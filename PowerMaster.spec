@@ -1,4 +1,4 @@
-﻿# -*- mode: python ; coding: utf-8 -*-
+# -*- mode: python ; coding: utf-8 -*-
 # PowerMaster.spec - PyInstaller Specification for PowerMaster_ASUS (ТЗ-26, Рекомендация 2.4)
 # Build Standalone Windows Tray Application (--noconsole, all hidden imports included)
 
@@ -8,9 +8,7 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[
-        ('config.json', '.'),
-    ],
+    datas=[],
     hiddenimports=[
         'pystray',
         'pystray._win32',
@@ -35,7 +33,6 @@ a = Analysis(
         'tkinter.messagebox',
         'settings_dialog',
         'asus_services',
-        'tray_enhancements',
         'updater',
         'update_dialog',
         'icon_generator',
@@ -49,6 +46,9 @@ a = Analysis(
         'power_plan',
         'config',
         'autostart',
+        'i18n',
+        'win32_native',
+        'gui_host',
     ],
     hookspath=[],
     hooksconfig={},
@@ -62,21 +62,55 @@ a = Analysis(
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
-exe = EXE(
+# 1. --onedir target for Inno Setup installer (C:\Program Files\PowerMaster_ASUS\)
+exe_onedir = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='PowerMaster_ASUS',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
     upx_exclude=[],
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+    icon=None,
+    version='version_info.txt',
+)
+
+coll = COLLECT(
+    exe_onedir,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='PowerMaster_ASUS',
+)
+
+# 2. --onefile target for standalone Portable distribution
+exe_portable = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.zipfiles,
+    a.datas,
+    [],
+    name='PowerMaster_ASUS_Portable',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
     runtime_tmpdir=None,
-    console=False, # --noconsole: запуск в фоне без окна консоли cmd
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

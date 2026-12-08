@@ -20,109 +20,8 @@ from typing import Dict, Any, Optional, Callable
 
 logger = logging.getLogger("PowerMaster.SettingsGUI")
 
-# Словарь встроенной интернационализации (I18N)
-I18N = {
-    "ru": {
-        "title": "PowerMaster ASUS - Настройки",
-        "tab_games": "🎮 Игры и процессы",
-        "tab_appearance": "🎨 Внешний вид",
-        "tab_system": "⚙️ Система и Язык",
-        "game_dirs": "Отслеживаемые каталоги игр:",
-        "btn_add_dir": "+ Добавить папку...",
-        "btn_remove_dir": "- Удалить папку",
-        "game_procs": "Исполняемые файлы игр (.exe):",
-        "btn_add_proc": "+ Добавить процесс",
-        "btn_remove_proc": "- Удалить",
-        "icon_style": "Стиль иконки в системном трее:",
-        "icon_style_tile": "🔲 Огромная (Сплошная плитка - стиль Antigravity)",
-        "icon_style_d": "🚀 Увеличенный силуэт (Скорость: Ракета / Авто / Вело)",
-        "icon_style_a": "⚡ Неоновое кольцо с молнией (Адаптивное)",
-        "icon_style_b": "🔋 Минималистичный индикатор батареи",
-        "icon_style_c": "🛡️ Классический щит ASUS TUF / ROG",
-        "preview": "Предпросмотр иконки:",
-        "language": "Язык интерфейса (Language):",
-        "charge_limit": "Лимит заряда батареи ASUS:",
-        "battery_note": "ℹ️ Если батарея уже заряжена на 100%, отключите зарядку и дайте разрядиться ниже лимита. Ноутбук не разряжает батарею от сети.",
-        "idle_timeout": "Таймер системного простоя (минуты):",
-        "notify_change": "Всплывающие уведомления при смене плана питания",
-        "github_token": "GitHub Token (для обновлений из приватного репозитория):",
-        "btn_paste": "📋 Вставить",
-        "btn_check_updates": "🔍 Проверить обновления сейчас",
-        "btn_save": "Сохранить и применить",
-        "btn_cancel": "Отмена",
-        "saved_success": "Настройки успешно сохранены и применены!",
-        "ui_theme": "Тема оформления интерфейса:",
-        "ui_theme_cyber": "TUF Cyber Dark (Игровая)",
-        "ui_theme_minimal": "Clean Minimalist (Нейтральная)",
-        "ui_theme_oled": "High-Contrast OLED (Высокий контраст)",
-        "ui_theme_light": "Light Modern (Светлая)",
-        "ui_scale": "Масштаб интерфейса и шрифтов:",
-        "ui_scale_100": "100% (Стандартный)",
-        "ui_scale_125": "125% (Увеличенный)",
-        "ui_scale_150": "150% (Огромный / Крупный)",
-        "auto_switching": "Включить авто-переключение планов питания (FSM правила)",
-        "btn_resume_auto": "⚡ Возобновить авторежим",
-        "resumed_auto_msg": "Автоматический режим успешно возобновлен!\nРучные ограничения сброшены.",
-        "asus_services_title": "Службы ASUS (конфликтующие с PowerMaster):",
-        "asus_services_running": "⚠️ Работают службы ASUS: {count} шт. (могут сбрасывать лимит батареи)",
-        "asus_services_disabled": "✅ Службы ASUS отключены и нейтрализованы",
-        "asus_services_none": "ℹ️ Службы ASUS не установлены в системе",
-        "btn_disable_asus_services": "🛑 Отключить службы ASUS",
-        "btn_enable_asus_services": "🔄 Включить службы ASUS",
-        "asus_services_disabled_success": "Службы ASUS успешно остановлены и отключены!",
-        "asus_services_enabled_success": "Службы ASUS успешно включены и запущены!"
-    },
-    "en": {
-        "title": "PowerMaster ASUS - Settings",
-        "tab_games": "🎮 Games & Processes",
-        "tab_appearance": "🎨 Appearance",
-        "tab_system": "⚙️ System & Language",
-        "game_dirs": "Monitored Game Directories:",
-        "btn_add_dir": "+ Add Folder...",
-        "btn_remove_dir": "- Remove Folder",
-        "game_procs": "Monitored Game Executables (.exe):",
-        "btn_add_proc": "+ Add Process",
-        "btn_remove_proc": "- Remove",
-        "icon_style": "System Tray Icon Style:",
-        "icon_style_tile": "🔲 Huge Icon (Solid App Tile - Antigravity Style)",
-        "icon_style_d": "🚀 Large Silhouette (Speed: Rocket / Car / Bike)",
-        "icon_style_a": "⚡ Neon Dynamic Ring with Lightning",
-        "icon_style_b": "🔋 Minimal Battery Percentage Gauge",
-        "icon_style_c": "🛡️ Classic ASUS TUF / ROG Shield",
-        "preview": "Icon Preview:",
-        "language": "Interface Language:",
-        "charge_limit": "ASUS Battery Charge Limit:",
-        "battery_note": "ℹ️ If battery is at 100%, unplug charger to discharge below threshold. Laptop does not actively drain on AC.",
-        "idle_timeout": "Idle Timeout (minutes):",
-        "notify_change": "Show notifications on power plan switch",
-        "github_token": "GitHub Token (for private repository updates):",
-        "btn_paste": "📋 Paste",
-        "btn_check_updates": "🔍 Check for updates now",
-        "btn_save": "Save & Apply",
-        "btn_cancel": "Cancel",
-        "saved_success": "Settings saved and applied successfully!",
-        "ui_theme": "UI Theme:",
-        "ui_theme_cyber": "TUF Cyber Dark (Gaming)",
-        "ui_theme_minimal": "Clean Minimalist (Neutral)",
-        "ui_theme_oled": "High-Contrast OLED (Max Contrast)",
-        "ui_theme_light": "Light Modern (Light Theme)",
-        "ui_scale": "UI & Font Scaling:",
-        "ui_scale_100": "100% (Standard)",
-        "ui_scale_125": "125% (Large)",
-        "ui_scale_150": "150% (Huge)",
-        "auto_switching": "Enable automatic power plan switching (FSM rules)",
-        "btn_resume_auto": "⚡ Resume Auto Mode",
-        "resumed_auto_msg": "Automatic mode resumed successfully!\nManual overrides cleared.",
-        "asus_services_title": "ASUS Services (conflicting with PowerMaster):",
-        "asus_services_running": "⚠️ ASUS services running: {count} (may override battery limit)",
-        "asus_services_disabled": "✅ ASUS services disabled and neutralized",
-        "asus_services_none": "ℹ️ ASUS services not found on system",
-        "btn_disable_asus_services": "🛑 Disable ASUS Services",
-        "btn_enable_asus_services": "🔄 Enable ASUS Services",
-        "asus_services_disabled_success": "ASUS services successfully stopped and disabled!",
-        "asus_services_enabled_success": "ASUS services successfully enabled and started!"
-    }
-}
+# Централизованный словарь интернационализации (I18N) из модуля i18n.py
+from i18n import STRINGS as I18N, tr
 
 class SettingsWindow:
     """
@@ -204,7 +103,21 @@ class SettingsWindow:
 
     def _on_close(self):
         SettingsWindow._instance = None
-        self.root.destroy()
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        # Прерывать Tcl mainloop разрешено ТОЛЬКО для автономного tk.Tk,
+        # категорически запрещено для дочерних окон tk.Toplevel (F-01)!
+        owns_root = isinstance(root, tk.Tk)
+        try:
+            if owns_root:
+                root.quit()
+        except Exception:
+            pass
+        try:
+            root.destroy()
+        except Exception:
+            pass
 
     def _build_ui(self):
         # 1. Сначала закрепляем нижнюю панель кнопок на самом дне (side="bottom")
@@ -460,9 +373,9 @@ class SettingsWindow:
 
         # Контекстное меню по правому клику мыши
         self.token_menu = tk.Menu(self.token_entry, tearoff=0)
-        self.token_menu.add_command(label="Вставить", command=self._paste_clipboard_token)
-        self.token_menu.add_command(label="Копировать", command=lambda: self._copy_to_clipboard(self.token_entry.get()))
-        self.token_menu.add_command(label="Очистить", command=lambda: self.token_entry.delete(0, tk.END))
+        self.token_menu.add_command(label=self.t.get("menu_paste", "Вставить"), command=self._paste_clipboard_token)
+        self.token_menu.add_command(label=self.t.get("menu_copy", "Копировать"), command=lambda: self._copy_to_clipboard(self.token_entry.get()))
+        self.token_menu.add_command(label=self.t.get("menu_clear", "Очистить"), command=lambda: self.token_entry.delete(0, tk.END))
         self.token_entry.bind("<Button-3>", lambda event: self.token_menu.tk_popup(event.x_root, event.y_root))
 
         btn_check = ttk.Button(token_frame, text=self.t.get("btn_check_updates", "🔍 Проверить обновления"), command=self._check_updates_now)
@@ -506,7 +419,8 @@ class SettingsWindow:
         except Exception as e:
             logger.debug(f"Error checking ASUS services UI: {e}")
             if hasattr(self, "lbl_asus_status"):
-                self.lbl_asus_status.config(text=f"Статус недоступен: {e}", foreground="#888888")
+                err_text = self.t.get("asus_status_unavailable", "Статус недоступен: {err}").format(err=e)
+                self.lbl_asus_status.config(text=err_text, foreground="#888888")
 
     def _toggle_asus_services(self):
         try:
@@ -518,7 +432,7 @@ class SettingsWindow:
             action = "disable" if running > 0 else "enable"
 
             self.btn_toggle_asus.config(state="disabled")
-            self.lbl_asus_status.config(text="⏳ Выполнение операции...", foreground="#888888")
+            self.lbl_asus_status.config(text=self.t.get("asus_op_in_progress", "⏳ Выполнение операции..."), foreground="#888888")
 
             def _worker():
                 try:
@@ -545,18 +459,18 @@ class SettingsWindow:
         except Exception as e:
             logger.error(f"Failed to toggle ASUS services: {e}")
             self._refresh_asus_services_ui()
-            messagebox.showerror("PowerMaster", f"Ошибка изменения служб: {e}", parent=self.root)
+            messagebox.showerror(self.t.get("asus_err_title", "Ошибка изменения служб"), f"{e}", parent=self.root)
 
     def _on_toggle_completed(self, ok: bool, msg: str, action: str):
         self._refresh_asus_services_ui()
         if ok:
             succ_msg = self.t.get(
                 "asus_services_disabled_success" if action == "disable" else "asus_services_enabled_success",
-                "Операция со службами успешно завершена!"
+                self.t.get("asus_op_completed", "Операция со службами успешно завершена!")
             )
             messagebox.showinfo("PowerMaster", succ_msg, parent=self.root)
         else:
-            messagebox.showwarning("PowerMaster", msg or "Операция отменена.", parent=self.root)
+            messagebox.showwarning("PowerMaster", msg or self.t.get("asus_op_cancelled", "Операция отменена."), parent=self.root)
 
     def _paste_clipboard_token(self):
         try:
@@ -594,7 +508,7 @@ class SettingsWindow:
             if has_update and rel_info:
                 self.root.after(0, lambda: show_update_dialog(updater, rel_info, on_complete_callback=self.on_quit_callback))
             else:
-                self.root.after(0, lambda: messagebox.showinfo("PowerMaster", msg or "У вас установлена последняя версия!", parent=self.root))
+                self.root.after(0, lambda: messagebox.showinfo("PowerMaster", msg or self.t.get("latest_version_installed", "У вас установлена последняя версия!"), parent=self.root))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -700,7 +614,7 @@ def open_settings_window(config_obj, on_save_callback=None, on_quit_callback=Non
         try:
             if root.winfo_exists():
                 gui_thread_id = getattr(root, "_gui_thread_id", None)
-                if (gui_thread_id is not None and threading.get_ident() == gui_thread_id) or threading.current_thread().name == "PowerMasterDashboardGUI":
+                if (gui_thread_id is not None and threading.get_ident() == gui_thread_id) or threading.current_thread().name in ("PowerMasterDashboardGUI", "PowerMasterGuiHost"):
                     win = SettingsWindow(config_obj, on_save_callback, on_quit_callback)
                     return win
                 else:
@@ -709,13 +623,26 @@ def open_settings_window(config_obj, on_save_callback=None, on_quit_callback=Non
         except Exception as e:
             logger.debug(f"Error checking active Tk root: {e}")
 
+    try:
+        from gui_host import GuiHostThread
+        GuiHostThread.dispatch(lambda: SettingsWindow(config_obj, on_save_callback, on_quit_callback))
+        return None
+    except Exception:
+        pass
+
     def _tk_thread():
+        win = None
         try:
             win = SettingsWindow(config_obj, on_save_callback, on_quit_callback)
             win.root.mainloop()
         except Exception as e:
             logger.error(f"Error in Tkinter mainloop: {e}")
         finally:
+            try:
+                if win and getattr(win, "root", None):
+                    win.root.destroy()
+            except Exception:
+                pass
             SettingsWindow._instance = None
 
     t = threading.Thread(target=_tk_thread, daemon=True, name="PowerMasterSettingsGUI")

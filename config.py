@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 APP_NAME = "PowerMaster_ASUS"
 APP_TITLE = "PowerMaster ASUS TUF"
-APP_VERSION = "0.2.61-beta"
+APP_VERSION = "0.2.66"
 
 import sys
 import threading
@@ -22,6 +22,26 @@ if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
 else:
     BASE_DIR = Path(__file__).resolve().parent
+
+
+def is_portable_mode(base_dir: Path = BASE_DIR) -> bool:
+    r"""
+    Returns True only in dev mode, for *_Portable.exe, or when .portable/portable.txt marker exists.
+    All installed copies (in Program Files, C:\Tools, D:\Soft, etc.) return False.
+    """
+    if not getattr(sys, "frozen", False):
+        return True
+    try:
+        if "portable" in Path(sys.executable).name.lower():
+            return True
+        return (base_dir / ".portable").exists() or (base_dir / "portable.txt").exists()
+    except Exception:
+        return False
+
+
+def _is_program_files_install(base_dir: Path) -> bool:
+    """Checks whether the application executable is an installed instance rather than portable."""
+    return not is_portable_mode(base_dir)
 
 
 def _is_dir_writable(path: Path) -> bool:
@@ -40,10 +60,11 @@ def _is_dir_writable(path: Path) -> bool:
 def get_app_data_dir() -> Path:
     r"""
     Returns a writable directory for application settings and logs.
-    If BASE_DIR is writable (e.g. portable mode or development workspace), uses BASE_DIR.
-    Otherwise (e.g. installed in C:\Program Files (x86)\PowerMaster_ASUS), uses %APPDATA%\PowerMaster_ASUS.
+    If running in portable mode and BASE_DIR is writable, uses BASE_DIR.
+    Otherwise (installed in Program Files, C:\Tools, or unwritable dir),
+    uses %APPDATA%\PowerMaster_ASUS to eliminate Split-Brain configurations.
     """
-    if _is_dir_writable(BASE_DIR):
+    if is_portable_mode(BASE_DIR) and _is_dir_writable(BASE_DIR):
         return BASE_DIR
 
     appdata = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
@@ -52,9 +73,20 @@ def get_app_data_dir() -> Path:
     except Exception:
         pass
 
-    # Migrate defaults from BASE_DIR / config.json if present
-    base_cfg = BASE_DIR / "config.json"
+    # 1. One-time migration from legacy %LOCALAPPDATA%\PowerMaster_ASUS\config.json -> %APPDATA%
     user_cfg = appdata / "config.json"
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata and not user_cfg.exists():
+        legacy_cfg = Path(local_appdata) / APP_NAME / "config.json"
+        if legacy_cfg.exists():
+            try:
+                import shutil
+                shutil.copy2(legacy_cfg, user_cfg)
+            except Exception:
+                pass
+
+    # 2. Migrate defaults from BASE_DIR / config.json if present and user_cfg missing
+    base_cfg = BASE_DIR / "config.json"
     if base_cfg.exists() and not user_cfg.exists():
         try:
             import shutil
@@ -120,6 +152,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "perfboostmode_disabled_in_saver": True,
     "balanced_perf_boost_mode": 3,
     "windows_energy_saver_manual": False,
+    "enable_deep_idle": True,
+    "deep_idle_timeout_seconds": 180,
+    "deep_idle_aura_off": True,
+    "deep_idle_aspm_enabled": True,
+    "deep_idle_perf_epp": 100,
     "power_plans": {
         "high_performance": GUID_HIGH_PERFORMANCE,
         "balanced": GUID_BALANCED,
@@ -162,8 +199,8 @@ def encrypt_secret(plaintext: str) -> str:
         )
         return DPAPI_PREFIX + base64.b64encode(encrypted_bytes).decode("ascii")
     except Exception as e:
-        _cfg_logger.error(f"DPAPI encryption failed: {e}")
-        return clean
+        _cfg_logger.error(f"DPAPI encryption failed (refusing plaintext fallback): {e}")
+        return ""
 
 
 def decrypt_secret(ciphertext: str) -> str:
@@ -222,11 +259,12 @@ class Config:
         with self._lock:
             if self._path.exists():
                 try:
-                    self._last_mtime = os.path.getmtime(self._path)
+                    mtime_before = os.path.getmtime(self._path)
                     with open(self._path, "r", encoding="utf-8") as f:
                         loaded = json.load(f)
                         if isinstance(loaded, dict):
                             self._data.update(loaded)
+                    self._last_mtime = mtime_before
                     removed_legacy = False
                     for k in LEGACY_SUPER_ECO_KEYS:
                         if k in self._data:
@@ -251,10 +289,15 @@ class Config:
         with self._lock:
             tmp_path: Optional[Path] = None
             try:
-                # Гарантируем, что перед записью на диск github_token всегда зашифрован DPAPI
+                # Гарантируем, что перед записью на диск github_token зашифрован DPAPI (без сброса в plaintext)
                 raw_tok = self._data.get("github_token", "")
                 if isinstance(raw_tok, str) and raw_tok and not raw_tok.startswith(DPAPI_PREFIX):
-                    self._data["github_token"] = encrypt_secret(raw_tok)
+                    enc_tok = encrypt_secret(raw_tok)
+                    if HAS_WIN32CRYPT and win32crypt is not None and not enc_tok.startswith(DPAPI_PREFIX):
+                        _cfg_logger.error("Refusing to persist unencrypted github_token after DPAPI failure.")
+                        self._data["github_token"] = ""
+                    else:
+                        self._data["github_token"] = enc_tok
 
                 target_dir = self._path.parent
                 target_dir.mkdir(parents=True, exist_ok=True)
@@ -484,6 +527,46 @@ class Config:
         if value not in ("standard", "large", "huge"):
             value = "standard"
         self.set("tray_menu_text_size", value)
+
+    @property
+    def enable_deep_idle(self) -> bool:
+        return bool(self.get("enable_deep_idle", True))
+
+    @enable_deep_idle.setter
+    def enable_deep_idle(self, value: bool) -> None:
+        self.set("enable_deep_idle", bool(value))
+
+    @property
+    def deep_idle_timeout_seconds(self) -> int:
+        return int(self.get("deep_idle_timeout_seconds", 180))
+
+    @deep_idle_timeout_seconds.setter
+    def deep_idle_timeout_seconds(self, value: int) -> None:
+        self.set("deep_idle_timeout_seconds", max(30, int(value)))
+
+    @property
+    def deep_idle_aura_off(self) -> bool:
+        return bool(self.get("deep_idle_aura_off", True))
+
+    @deep_idle_aura_off.setter
+    def deep_idle_aura_off(self, value: bool) -> None:
+        self.set("deep_idle_aura_off", bool(value))
+
+    @property
+    def deep_idle_aspm_enabled(self) -> bool:
+        return bool(self.get("deep_idle_aspm_enabled", True))
+
+    @deep_idle_aspm_enabled.setter
+    def deep_idle_aspm_enabled(self, value: bool) -> None:
+        self.set("deep_idle_aspm_enabled", bool(value))
+
+    @property
+    def deep_idle_perf_epp(self) -> int:
+        return int(self.get("deep_idle_perf_epp", 100))
+
+    @deep_idle_perf_epp.setter
+    def deep_idle_perf_epp(self, value: int) -> None:
+        self.set("deep_idle_perf_epp", max(0, min(100, int(value))))
 
 
 # Global config singleton

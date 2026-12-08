@@ -15,6 +15,7 @@ from updater import GitHubReleaseInfo, GitHubPrivateUpdater
 logger = logging.getLogger("PowerMaster.UpdateDialog")
 
 from config import config
+from i18n import tr, get_lang
 
 try:
     from dashboard import THEMES
@@ -113,6 +114,7 @@ class UpdateDialog:
         if hasattr(self, "_initialized") and self._initialized:
             return
         self._initialized = True
+        self._is_downloading = False
         self.updater = updater
         self.release_info = release_info
         self.on_complete_callback = on_complete_callback
@@ -133,7 +135,8 @@ class UpdateDialog:
                 self.root = tk.Tk()
         else:
             self.root = tk.Tk()
-        self.root.title("PowerMaster ASUS - Доступно обновление")
+        curr_lang = get_lang(config)
+        self.root.title(f"PowerMaster ASUS - {tr('update_dialog_title', lang=curr_lang)}")
 
         w = self.scale_data["win_w"]
         h = self.scale_data["win_h"]
@@ -209,8 +212,11 @@ class UpdateDialog:
         lbl_icon = ttk.Label(header_frame, text="🚀", style="UpdateIcon.TLabel")
         lbl_icon.pack(side="left", padx=(0, 15))
 
-        title_text = f"Доступна новая версия: v{self.release_info.version}"
-        sub_text = f"Текущая версия: v{self.updater.current_version} • Размер: {self.release_info.asset_size / (1024*1024):.1f} MB"
+        curr_lang = get_lang(config)
+        title_text = tr("update_dialog_header", lang=curr_lang, tag=f"v{self.release_info.version}")
+        curr_label = "Current version:" if curr_lang == "en" else "Текущая версия:"
+        size_label = "Size:" if curr_lang == "en" else "Размер:"
+        sub_text = f"{curr_label} v{self.updater.current_version} • {size_label} {self.release_info.asset_size / (1024*1024):.1f} MB"
 
         info_frame = ttk.Frame(header_frame, style="UpdateMain.TFrame")
         info_frame.pack(side="left", fill="both", expand=True)
@@ -222,10 +228,10 @@ class UpdateDialog:
         btn_frame = ttk.Frame(main_container, style="UpdateMain.TFrame")
         btn_frame.pack(side="bottom", fill="x", pady=(10, 0))
 
-        self.update_btn = ttk.Button(btn_frame, text="Обновить сейчас", style="UpdateAccent.TButton", command=self._start_download)
+        self.update_btn = ttk.Button(btn_frame, text=tr("update_dialog_btn_download", lang=curr_lang), style="UpdateAccent.TButton", command=self._start_download)
         self.update_btn.pack(side="right", padx=(8, 0))
 
-        self.later_btn = ttk.Button(btn_frame, text="Напомнить позже", style="UpdateSec.TButton", command=self._on_close)
+        self.later_btn = ttk.Button(btn_frame, text=tr("update_dialog_btn_cancel", lang=curr_lang), style="UpdateSec.TButton", command=self._on_close)
         self.later_btn.pack(side="right")
 
         # 3. Прогресс-бар скачивания (Над кнопками)
@@ -241,11 +247,13 @@ class UpdateDialog:
         )
         self.progress_bar.pack(fill="x")
 
-        self.status_lbl = ttk.Label(self.progress_frame, text="Готово к установке", style="UpdateStatus.TLabel")
+        status_text = "Ready to download" if curr_lang == "en" else "Готово к установке"
+        self.status_lbl = ttk.Label(self.progress_frame, text=status_text, style="UpdateStatus.TLabel")
         self.status_lbl.pack(anchor="w", pady=(4, 0))
 
         # 4. Заголовок описания релиза
-        ttk.Label(main_container, text="Что нового в этой версии:", style="UpdateSection.TLabel").pack(side="top", anchor="w", pady=(5, 4))
+        changelog_lbl = "Release Notes:" if curr_lang == "en" else "Что нового в этой версии:"
+        ttk.Label(main_container, text=changelog_lbl, style="UpdateSection.TLabel").pack(side="top", anchor="w", pady=(5, 4))
 
         # 5. Описание релиза (Changelog Section) - заполняет все оставшееся место по центру
         txt_frame = ttk.Frame(main_container, style="UpdateMain.TFrame")
@@ -332,9 +340,17 @@ class UpdateDialog:
         self.changelog_text.configure(state="disabled")
 
     def _start_download(self):
+        if getattr(self, "_is_downloading", False):
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except Exception:
+            return
+        self._is_downloading = True
         self.update_btn.configure(state="disabled")
         self.later_btn.configure(state="disabled")
-        self.status_lbl.configure(text="Подключение к защищенному серверу и скачивание...")
+        self.status_lbl.configure(text=tr("update_status_downloading", cfg_obj=config))
 
         # Скачивание в фоновом потоке
         threading.Thread(target=self._download_worker, daemon=True).start()
@@ -345,41 +361,67 @@ class UpdateDialog:
                 pct = (downloaded / total) * 100.0
                 mb_down = downloaded / (1024 * 1024)
                 mb_tot = total / (1024 * 1024)
-                self.root.after(0, lambda: self._update_progress(pct, f"Скачано: {mb_down:.1f} MB из {mb_tot:.1f} MB ({pct:.0f}%)"))
+                status_text = tr("update_status_progress", cfg_obj=config, mb_down=mb_down, mb_tot=mb_tot, pct=pct)
+                try:
+                    if self.root.winfo_exists():
+                        self.root.after(0, lambda: self._update_progress(pct, status_text))
+                except Exception:
+                    pass
 
         ok, result = self.updater.download_installer(self.release_info, progress_callback=progress)
         if ok:
             installer_path = result
-            self.root.after(0, lambda: self._on_download_complete(installer_path))
+            try:
+                if self.root.winfo_exists():
+                    self.root.after(0, lambda: self._on_download_complete(installer_path))
+            except Exception:
+                pass
         else:
             err_msg = result
-            self.root.after(0, lambda: self._on_download_error(err_msg))
+            try:
+                if self.root.winfo_exists():
+                    self.root.after(0, lambda: self._on_download_error(err_msg))
+            except Exception:
+                pass
 
     def _update_progress(self, pct: float, status_text: str):
-        self.progress_var.set(pct)
-        self.status_lbl.configure(text=status_text)
+        try:
+            if not self.root.winfo_exists():
+                return
+            self.progress_var.set(pct)
+            self.status_lbl.configure(text=status_text)
+        except Exception:
+            pass
 
     def _on_download_complete(self, installer_path: str):
-        self.status_lbl.configure(text="Загрузка завершена! Запуск установщика...")
+        try:
+            if not self.root.winfo_exists():
+                return
+        except Exception:
+            return
+        self.status_lbl.configure(text=tr("update_status_complete", cfg_obj=config))
         logger.info(f"Installer downloaded successfully to: {installer_path}")
 
         ok = self.updater.execute_inno_setup(installer_path, silent=True)
         if ok:
-            self.status_lbl.configure(text="Установщик запущен!\nПриложение закроется и перезапустится автоматически...")
+            self.status_lbl.configure(text=tr("update_status_running", cfg_obj=config))
             self.update_btn.configure(state="disabled")
             self.later_btn.configure(state="disabled")
             # 1 секунда — показать статус пользователю и быстро освободить процесс/файлы
             self.root.after(1000, self._do_shutdown_and_exit)
         else:
+            self._is_downloading = False
             messagebox.showerror(
-                "Ошибка обновления",
-                f"Не удалось запустить установщик:\n{installer_path}\nЗапустите файл вручную.",
+                tr("update_err_title", cfg_obj=config),
+                tr("update_err_launch", cfg_obj=config, path=installer_path),
                 parent=self.root,
             )
-            self.update_btn.configure(state="normal")
-            self.later_btn.configure(state="normal")
+            if self.root.winfo_exists():
+                self.update_btn.configure(state="normal")
+                self.later_btn.configure(state="normal")
 
     def _do_shutdown_and_exit(self):
+        self._is_downloading = False
         try:
             self._on_close()
         except Exception:
@@ -400,12 +442,21 @@ class UpdateDialog:
         threading.Thread(target=_force_exit, daemon=True, name="PowerMasterUpdateExitWatcher").start()
 
     def _on_download_error(self, err_msg: str):
-        self.status_lbl.configure(text="Ошибка загрузки.")
-        messagebox.showerror("Ошибка обновления", err_msg, parent=self.root)
-        self.update_btn.configure(state="normal")
-        self.later_btn.configure(state="normal")
+        self._is_downloading = False
+        try:
+            if not self.root.winfo_exists():
+                return
+            self.status_lbl.configure(text=tr("update_status_error", cfg_obj=config))
+            messagebox.showerror(tr("update_err_title", cfg_obj=config), err_msg, parent=self.root)
+            if self.root.winfo_exists():
+                self.update_btn.configure(state="normal")
+                self.later_btn.configure(state="normal")
+        except Exception:
+            pass
 
     def _on_close(self):
+        if getattr(self, "_is_downloading", False):
+            return
         UpdateDialog._instance = None
         try:
             self.root.destroy()
@@ -414,7 +465,7 @@ class UpdateDialog:
 
 
 def show_update_dialog(updater, release_info, on_complete_callback=None):
-    """Глобальная функция запуска окна обновления в безопасном GUI-контексте."""
+    """Глобальная функция запуска окна обновления в едином GuiHostThread."""
     if UpdateDialog._instance is not None:
         try:
             if hasattr(UpdateDialog._instance, "root") and UpdateDialog._instance.root.winfo_exists():
@@ -426,6 +477,13 @@ def show_update_dialog(updater, release_info, on_complete_callback=None):
                 return None
         except Exception:
             UpdateDialog._instance = None
+
+    try:
+        from gui_host import GuiHostThread
+        GuiHostThread.dispatch(lambda: UpdateDialog(updater, release_info, on_complete_callback))
+        return None
+    except Exception:
+        pass
 
     root = getattr(tk, "_default_root", None)
     if root is not None:
@@ -444,6 +502,6 @@ def show_update_dialog(updater, release_info, on_complete_callback=None):
             logger.error(f"Error in UpdateDialog mainloop: {e}")
         finally:
             UpdateDialog._instance = None
-    t = threading.Thread(target=_dialog_thread, daemon=False, name="PowerMasterUpdateGUI")
+    t = threading.Thread(target=_dialog_thread, daemon=True, name="PowerMasterUpdateGUI")
     t.start()
     return t

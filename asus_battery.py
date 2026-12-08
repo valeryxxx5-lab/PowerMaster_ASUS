@@ -20,8 +20,7 @@ import subprocess
 import sys
 from typing import Optional, Tuple
 
-import pythoncom
-import win32com.client
+
 
 from config import (
     ASUS_WMI_NAMESPACE,
@@ -30,6 +29,13 @@ from config import (
     ASUS_DEVICE_ID_BATTERY_LIMIT,
     config,
 )
+from win32_native import (
+    get_system32_exe,
+    invoke_atkacpi_devs,
+    is_admin,
+    query_atkacpi_dsts,
+    shell_execute_wait,
+)
 
 logger = logging.getLogger("PowerMaster.Battery")
 
@@ -37,84 +43,37 @@ IOCTL_ASUS_DEVS = 0x0022240C
 ASUS_ACPI_DEVICE_PATH = r"\\.\ATKACPI\ASLDSRV"
 
 
-def is_admin() -> bool:
-    """Returns True if the current process is running with elevated Administrator privileges."""
-    try:
-        return ctypes.windll.shell32.IsUserAnAdmin() != 0
-    except Exception as e:
-        logger.debug(f"Failed to check admin privileges: {e}")
-        return False
-
-
 class AsusBatteryController:
     """Controls battery charging limit on ASUS laptops (TUF / ROG / ZenBook)."""
 
     DEVICE_ID_BATTERY_LIMIT = ASUS_DEVICE_ID_BATTERY_LIMIT
+    DEVICE_ID_KBD_BACKLIGHT = 0x00050021
+    DEVICE_ID_AURA_STATE = 0x00100056
     VALID_LIMITS = (60, 80, 100)
 
     @classmethod
-    def _execute_ioctl_devs(cls, limit: int) -> Tuple[bool, str]:
+    def _execute_ioctl_devs(cls, device_id_or_limit: int, control_status: Optional[int] = None) -> Tuple[bool, str]:
         r"""
         Executes DEVS method via ASUS ACPI kernel driver (\\.\ATKACPI\ASLDSRV).
-        This is direct kernel-level IOCTL communication: 100x faster than WMI/CIM,
-        zero COM marshalling, zero PowerShell overhead, and works reliably without UAC elevation.
         """
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateFileW.argtypes = [
-            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p
-        ]
-        kernel32.CreateFileW.restype = wintypes.HANDLE
-        kernel32.DeviceIoControl.argtypes = [
-            wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
-            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p
-        ]
-        kernel32.DeviceIoControl.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
+        if control_status is None:
+            dev_id = cls.DEVICE_ID_BATTERY_LIMIT
+            stat_val = int(device_id_or_limit)
+        else:
+            dev_id = int(device_id_or_limit)
+            stat_val = int(control_status)
+        return invoke_atkacpi_devs(dev_id, stat_val, ASUS_ACPI_DEVICE_PATH)
 
-        try:
-            h_device = kernel32.CreateFileW(
-                ASUS_ACPI_DEVICE_PATH,
-                0xC0000000,  # GENERIC_READ | GENERIC_WRITE
-                0x00000003,  # FILE_SHARE_READ | FILE_SHARE_WRITE
-                None,
-                3,           # OPEN_EXISTING
-                0,
-                None,
-            )
-            invalid_h = wintypes.HANDLE(-1).value
-            if h_device == invalid_h or h_device == 0 or h_device is None:
-                err = ctypes.GetLastError()
-                return False, f"ASUS ACPI device {ASUS_ACPI_DEVICE_PATH} open failed (WinError {err})"
-
-            try:
-                # DEVS payload: 4-byte magic 'DEVS' (0x53564544), 4-byte size (8), 4-byte Device_ID, 4-byte Control_status
-                in_buf = struct.pack("<IIII", 0x53564544, 8, cls.DEVICE_ID_BATTERY_LIMIT, int(limit))
-                out_buf = ctypes.create_string_buffer(1024)
-                bytes_returned = ctypes.c_ulong(0)
-
-                success = ctypes.windll.kernel32.DeviceIoControl(
-                    h_device,
-                    IOCTL_ASUS_DEVS,
-                    in_buf,
-                    len(in_buf),
-                    out_buf,
-                    len(out_buf),
-                    ctypes.byref(bytes_returned),
-                    None,
-                )
-                if success:
-                    res_val = struct.unpack("<I", out_buf.raw[:4])[0]
-                    if res_val == 1:
-                        return True, f"Battery limit set to {limit}% successfully via ASUS ACPI IOCTL."
-                    return False, f"ASUS ACPI IOCTL returned status {res_val}"
-                err = ctypes.GetLastError()
-                return False, f"DeviceIoControl failed with WinError {err}"
-            finally:
-                ctypes.windll.kernel32.CloseHandle(h_device)
-        except Exception as e:
-            return False, f"IOCTL call error: {e}"
+    @classmethod
+    def set_keyboard_backlight_direct(cls, brightness: int) -> Tuple[bool, str]:
+        """
+        Sets keyboard backlight brightness (0=Off, 1=Low, 2=Med, 3=High) via direct ASUS ACPI IOCTL.
+        Sends direct IOCTL to both 0x00050021 (EC backlight brightness) and 0x00100056 (Aura state) in < 0.2 ms.
+        """
+        b = max(0, min(3, int(brightness)))
+        ok1, m1 = cls._execute_ioctl_devs(cls.DEVICE_ID_KBD_BACKLIGHT, b)
+        ok2, m2 = cls._execute_ioctl_devs(cls.DEVICE_ID_AURA_STATE, 1 if b > 0 else 0)
+        return (ok1 or ok2), f"KBD Backlight set to {b} (0x00050021: {m1}, 0x00100056: {m2})"
 
     @classmethod
     def _query_ioctl_dsts(cls) -> Tuple[Optional[int], str]:
@@ -122,101 +81,79 @@ class AsusBatteryController:
         Queries DSTS status via ASUS ACPI kernel driver.
         Returns (raw_dsts_value, message) or (None, error_msg).
         """
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateFileW.argtypes = [
-            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p
-        ]
-        kernel32.CreateFileW.restype = wintypes.HANDLE
-        kernel32.DeviceIoControl.argtypes = [
-            wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
-            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p
-        ]
-        kernel32.DeviceIoControl.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-
-        try:
-            h_device = kernel32.CreateFileW(
-                ASUS_ACPI_DEVICE_PATH,
-                0xC0000000,
-                0x00000003,
-                None,
-                3,
-                0,
-                None,
-            )
-            invalid_h = wintypes.HANDLE(-1).value
-            if h_device == invalid_h or h_device == 0 or h_device is None:
-                return None, "Device not accessible"
-            try:
-                # DSTS payload: 4-byte magic 'DSTS' (0x53545344), 4-byte size (4), 4-byte Device_ID
-                in_buf = struct.pack("<III", 0x53545344, 4, cls.DEVICE_ID_BATTERY_LIMIT)
-                out_buf = ctypes.create_string_buffer(1024)
-                bytes_returned = ctypes.c_ulong(0)
-                success = ctypes.windll.kernel32.DeviceIoControl(
-                    h_device,
-                    IOCTL_ASUS_DEVS,
-                    in_buf,
-                    len(in_buf),
-                    out_buf,
-                    len(out_buf),
-                    ctypes.byref(bytes_returned),
-                    None,
-                )
-                if success:
-                    val = struct.unpack("<I", out_buf.raw[:4])[0]
-                    return val, f"DSTS query success (0x{val:08X})"
-                return None, f"DeviceIoControl DSTS failed (WinError {ctypes.GetLastError()})"
-            finally:
-                ctypes.windll.kernel32.CloseHandle(h_device)
-        except Exception as e:
-            return None, f"IOCTL DSTS exception: {e}"
+        return query_atkacpi_dsts(cls.DEVICE_ID_BATTERY_LIMIT, ASUS_ACPI_DEVICE_PATH)
 
     @classmethod
     def _sync_registry(cls, limit: int) -> None:
         """
-        Syncs ChargingRate and ChargingMode to both parent AsusOptimization and
-        'ASUS Keyboard Hotkeys' registry keys across 64-bit and 32-bit registry views.
+        Always writes to canonical HKLM64\\SOFTWARE\\PowerMaster_ASUS\\Battery.
+        Syncs to legacy AsusOptimization keys only when running as Administrator.
         """
         try:
+            import time
             import winreg
 
             mode_map = {100: 1, 80: 2, 60: 3}
             charging_mode = mode_map.get(int(limit), 3)
+            ts_ms = int(time.time() * 1000)
+            view64 = getattr(winreg, "KEY_WOW64_64KEY", 0x0100)
+            view32 = getattr(winreg, "KEY_WOW64_32KEY", 0x0200)
+
+            # 1. Canonical PowerMaster_ASUS key (Users:Modify)
+            canonical_subkey = r"SOFTWARE\PowerMaster_ASUS\Battery"
+            try:
+                with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, canonical_subkey, 0, winreg.KEY_WRITE | view64) as k:
+                    winreg.SetValueEx(k, "ChargingRate", 0, winreg.REG_DWORD, int(limit))
+                    winreg.SetValueEx(k, "ChargingMode", 0, winreg.REG_DWORD, int(charging_mode))
+                    winreg.SetValueEx(k, "ASUS_BATTERY_CHARGING_LIMIT", 0, winreg.REG_DWORD, int(limit))
+                    winreg.SetValueEx(k, "ChargingRate_Timestamp", 0, getattr(winreg, "REG_QWORD", 11), ts_ms)
+            except PermissionError as pe:
+                logger.warning(f"Canonical registry sync access denied ({canonical_subkey}): {pe}")
+            except Exception as ex:
+                logger.debug(f"Canonical registry sync skipped ({canonical_subkey}): {ex}")
+
+            # 2. Legacy ASUS Optimization keys (Admin only)
+            if not is_admin():
+                return
 
             subkeys = (
                 r"SOFTWARE\ASUS\ASUS System Control Interface\AsusOptimization",
                 r"SOFTWARE\ASUS\ASUS System Control Interface\AsusOptimization\ASUS Keyboard Hotkeys",
             )
             views = (
-                winreg.KEY_WRITE | getattr(winreg, "KEY_WOW64_64KEY", 0x0100),
-                winreg.KEY_WRITE | getattr(winreg, "KEY_WOW64_32KEY", 0x0200),
+                ("HKLM64", winreg.KEY_WRITE | view64),
+                ("HKLM32", winreg.KEY_WRITE | view32),
             )
             for subkey in subkeys:
-                for access in views:
+                for view_name, access in views:
                     try:
                         with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, subkey, 0, access) as k:
                             winreg.SetValueEx(k, "ChargingRate", 0, winreg.REG_DWORD, int(limit))
                             winreg.SetValueEx(k, "ChargingMode", 0, winreg.REG_DWORD, int(charging_mode))
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+                            winreg.SetValueEx(k, "ASUS_BATTERY_CHARGING_LIMIT", 0, winreg.REG_DWORD, int(limit))
+                            winreg.SetValueEx(k, "ChargingRate_Timestamp", 0, getattr(winreg, "REG_QWORD", 11), ts_ms)
+                    except PermissionError as pe:
+                        logger.warning(f"Registry sync access denied ({view_name}\\{subkey}): {pe}")
+                    except Exception as ex:
+                        logger.debug(f"Registry sync skipped ({view_name}\\{subkey}): {ex}")
+        except Exception as e:
+            logger.debug(f"_sync_registry error: {e}")
 
     @staticmethod
     def _execute_wmi_devs_powershell(limit: int) -> Tuple[bool, str]:
         """
         Executes DEVS method via PowerShell.
-        Uses exact CIM parameter names: Device_ID and Control_status.
+        Uses exact CIM parameter names: Device_ID and Control_status, and checks $res.result -eq 1.
         """
         ps_cmd = (
             f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             f"$ErrorActionPreference = 'Stop'; "
             f"try {{ "
             f"$obj = Get-CimInstance -Namespace '{ASUS_WMI_NAMESPACE}' -ClassName '{ASUS_WMI_CLASS}'; "
+            f"if ($null -eq $obj) {{ throw 'WMI instance not found' }}; "
             f"$res = Invoke-CimMethod -InputObject $obj -MethodName '{ASUS_WMI_METHOD_SET}' "
             f"-Arguments @{{Device_ID = [uint32]{ASUS_DEVICE_ID_BATTERY_LIMIT}; Control_status = [uint32]{limit}}}; "
+            f"if ([int]$res.result -ne 1) {{ throw \"DEVS returned $($res.result)\" }}; "
             f"Write-Output \"SUCCESS:$($res.result)\" "
             f"}} catch {{ "
             f"[Console]::Error.WriteLine($_.Exception.Message); exit 1 "
@@ -231,8 +168,9 @@ class AsusBatteryController:
                 startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
                 startupinfo.wShowWindow = 0  # SW_HIDE
 
+            ps_exe = get_system32_exe("powershell.exe")
             result = subprocess.run(
-                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -243,7 +181,7 @@ class AsusBatteryController:
             )
             stdout = result.stdout.strip()
             stderr = result.stderr.strip()
-            if result.returncode == 0 and "SUCCESS" in stdout:
+            if result.returncode == 0 and "SUCCESS:1" in stdout:
                 return True, f"Battery limit set to {limit}% successfully via CIM."
             else:
                 err_msg = stderr or stdout or f"Exited with code {result.returncode}"
@@ -252,12 +190,21 @@ class AsusBatteryController:
             return False, f"PowerShell execution error: {e}"
 
     @classmethod
-    def set_charge_limit_direct(cls, limit: int) -> Tuple[bool, str]:
+    def set_charge_limit_direct(
+        cls,
+        limit: int,
+        fast_ioctl_only: bool = False,
+        persist_config: bool = True,
+    ) -> Tuple[bool, str]:
         r"""
         Sets the ASUS battery charge limit.
         Primary path: Direct kernel IOCTL (\\.\ATKACPI\ASLDSRV) - fast, reliable, zero-overhead.
         Fallback path 1: In-process WMI DEVS method.
         Fallback path 2: Out-of-process PowerShell CIM method.
+
+        If fast_ioctl_only=True (used during Windows shutdown/suspend):
+        Bypasses WMI and PowerShell CIM to ensure execution completes in < 0.5 ms without
+        blocking OS shutdown or triggering 0xC0000142 errors.
         """
         if limit not in cls.VALID_LIMITS:
             return False, f"Invalid charge limit: {limit}. Must be one of {cls.VALID_LIMITS}"
@@ -266,9 +213,15 @@ class AsusBatteryController:
         ok_ioctl, msg_ioctl = cls._execute_ioctl_devs(limit)
         if ok_ioctl:
             logger.info(f"Direct ASUS ACPI IOCTL invoked: limit={limit}%")
-            config.battery_charge_limit = limit
+            if persist_config:
+                config.battery_charge_limit = limit
             cls._sync_registry(limit)
             return True, f"Successfully set ASUS battery charge limit to {limit}% via ACPI IOCTL."
+
+        if fast_ioctl_only:
+            logger.warning(f"Fast IOCTL only requested (shutdown path); IOCTL failed ({msg_ioctl}), skipping WMI/CIM.")
+            cls._sync_registry(limit)
+            return False, f"Fast IOCTL only: {msg_ioctl}"
 
         logger.debug(f"IOCTL method unavailable/failed ({msg_ioctl}), falling back to WMI...")
 
@@ -278,6 +231,8 @@ class AsusBatteryController:
 
         wmi_err: Optional[Exception] = None
         try:
+            import pythoncom
+            import win32com.client
             pythoncom.CoInitialize()
             try:
                 locator = win32com.client.Dispatch("WbemScripting.SWbemLocator")
@@ -309,7 +264,8 @@ class AsusBatteryController:
                     status = result[0] if isinstance(result, (tuple, list)) and len(result) > 0 else result
                     if status == 1:
                         logger.info(f"Direct WMI DEVS invoked: result={result}, limit={limit}%")
-                        config.battery_charge_limit = limit
+                        if persist_config:
+                            config.battery_charge_limit = limit
                         cls._sync_registry(limit)
                         return True, f"Successfully set ASUS battery charge limit to {limit}% (WMI result: {result})."
                     else:
@@ -327,19 +283,19 @@ class AsusBatteryController:
         # 3. Tertiary path: PowerShell CIM fallback
         ok, msg = cls._execute_wmi_devs_powershell(limit)
         if ok:
-            config.battery_charge_limit = limit
+            if persist_config:
+                config.battery_charge_limit = limit
             cls._sync_registry(limit)
             return True, msg
         err_detail = f": {wmi_err}" if wmi_err else ""
         return False, f"Python WMI failed{err_detail}. PowerShell CIM fallback: {msg}"
 
     @classmethod
-    def set_charge_limit_elevated(cls, limit: int) -> Tuple[bool, str]:
+    def set_charge_limit_elevated(cls, limit: int, persist_config: bool = True) -> Tuple[bool, str]:
         if limit not in cls.VALID_LIMITS:
             return False, f"Invalid limit: {limit}. Must be one of {cls.VALID_LIMITS}"
 
-        # If already admin or IOCTL works without elevation, set directly!
-        ok, msg = cls.set_charge_limit_direct(limit)
+        ok, msg = cls.set_charge_limit_direct(limit, persist_config=persist_config)
         if ok:
             return True, msg
 
@@ -361,23 +317,20 @@ class AsusBatteryController:
             params = f'"{target_script}" --set-limit {limit}'
             work_dir = os.path.dirname(target_script)
 
-        try:
-            ret = ctypes.windll.shell32.ShellExecuteW(
-                None,
-                "runas",
-                python_exe,
-                params,
-                work_dir,
-                0,  # SW_HIDE
-            )
-            if ret > 32:
-                logger.info("UAC elevation launched successfully.")
+        ok_exec, exit_code, exec_msg = shell_execute_wait(
+            "runas",
+            python_exe,
+            params,
+            working_dir=work_dir,
+            show=0,
+            timeout_ms=30000,
+        )
+        if ok_exec:
+            logger.info("UAC elevation completed successfully.")
+            if persist_config:
                 config.battery_charge_limit = limit
-                return True, f"Requested elevation to set battery limit to {limit}%."
-            else:
-                return False, f"UAC prompt was rejected or failed (code {ret})."
-        except Exception as e:
-            return False, f"Failed to launch elevated process: {e}"
+            return True, f"Elevated battery limit set to {limit}%."
+        return False, f"UAC prompt was rejected or failed (code {exit_code}): {exec_msg}"
 
     @classmethod
     def get_current_limit(cls) -> Tuple[Optional[int], str]:
@@ -393,6 +346,8 @@ class AsusBatteryController:
             return saved_limit, f"Configured limit: {saved_limit}% (Read-only status: Non-Admin)"
 
         try:
+            import pythoncom
+            import win32com.client
             pythoncom.CoInitialize()
             try:
                 locator = win32com.client.Dispatch("WbemScripting.SWbemLocator")

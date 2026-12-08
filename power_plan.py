@@ -59,12 +59,19 @@ class PowerPlanManager:
     GUID_PROCESSOR_SETTINGS_SUBGROUP = "54533251-82be-4824-96c1-47b60b740d00"
     GUID_PROCTHROTTLEMAX = "bc5038f7-23e0-4960-96da-33abaf5935ec"
     GUID_PROC_PERF_BOOST_MODE = "be337238-0d82-4146-a960-4f3749d470c7"
+    GUID_PCIEXPRESS_SETTINGS_SUBGROUP = "501a4d13-42af-4429-9fd1-a8218c268e20"
+    GUID_ASPM_SETTING = "ee12f906-d277-404b-b6da-e5fa1a576df5"
+    GUID_PERF_ENERGY_PREF_ENERGY_SAVING = "36687f9e-e3a5-4dbf-b1dc-15eb381c6863"
 
     BOOST_DISABLED = 0
     BOOST_ENABLED = 1
     BOOST_AGGRESSIVE = 2
     BOOST_EFFICIENT = 3
     BOOST_EFFICIENT_AGGRESSIVE = 4
+
+    ASPM_OFF = 0
+    ASPM_MODERATE = 1
+    ASPM_MAX_POWER_SAVINGS = 2
 
     ALIASES = {
         "high": GUID_HIGH_PERFORMANCE,
@@ -277,10 +284,18 @@ class PowerPlanManager:
             scheme = GUID.from_string(canonical_guid)
             subgroup = GUID.from_string(cls.GUID_PROCESSOR_SETTINGS_SUBGROUP)
             perf_boost = GUID.from_string(cls.GUID_PROC_PERF_BOOST_MODE)
-            powrprof.PowerWriteACValueIndex(None, ctypes.byref(scheme), ctypes.byref(subgroup), ctypes.byref(perf_boost), value)
-            powrprof.PowerWriteDCValueIndex(None, ctypes.byref(scheme), ctypes.byref(subgroup), ctypes.byref(perf_boost), value)
+            ret_ac = powrprof.PowerWriteACValueIndex(None, ctypes.byref(scheme), ctypes.byref(subgroup), ctypes.byref(perf_boost), value)
+            ret_dc = powrprof.PowerWriteDCValueIndex(None, ctypes.byref(scheme), ctypes.byref(subgroup), ctypes.byref(perf_boost), value)
+            if ret_ac != 0 or ret_dc != 0:
+                msg = f"PowerWriteValueIndex failed for PERFBOOSTMODE (AC={ret_ac}, DC={ret_dc})"
+                logger.error(msg)
+                return False, msg
             if activate:
-                powrprof.PowerSetActiveScheme(None, ctypes.byref(scheme))
+                ret_act = powrprof.PowerSetActiveScheme(None, ctypes.byref(scheme))
+                if ret_act != 0:
+                    msg = f"PowerSetActiveScheme failed for PERFBOOSTMODE (code={ret_act})"
+                    logger.warning(msg)
+                    return False, msg
             logger.info(f"PERFBOOSTMODE set to {value} for scheme {canonical_guid} (activate={activate})")
             return True, f"PERFBOOSTMODE установлен в {value}"
         except Exception as e:
@@ -357,6 +372,171 @@ class PowerPlanManager:
         except Exception as e:
             logger.debug(f"Error reading processor throttle max: {e}")
             return None
+
+
+    @classmethod
+    def set_pcie_aspm(cls, mode: int, scheme_guid: Optional[str] = None, activate: bool = True) -> Tuple[bool, str]:
+        """
+        Sets PCI Express Link State Power Management (ASPM):
+          0 - Off
+          1 - Moderate Power Savings
+          2 - Maximum Power Savings (D3Cold for discrete GPU)
+        """
+        if powrprof is None:
+            return False, "powrprof.dll is not available"
+        canonical_guid = cls.resolve_guid(scheme_guid) if scheme_guid else (cls.get_active_plan()[0] or cls.GUID_SAVER)
+        val = max(0, min(2, int(mode)))
+        try:
+            scheme = GUID.from_string(canonical_guid)
+            subgroup = GUID.from_string(cls.GUID_PCIEXPRESS_SETTINGS_SUBGROUP)
+            aspm_setting = GUID.from_string(cls.GUID_ASPM_SETTING)
+            ret_ac = powrprof.PowerWriteACValueIndex(None, ctypes.byref(scheme), ctypes.byref(subgroup), ctypes.byref(aspm_setting), val)
+            ret_dc = powrprof.PowerWriteDCValueIndex(None, ctypes.byref(scheme), ctypes.byref(subgroup), ctypes.byref(aspm_setting), val)
+            if ret_ac != 0 or ret_dc != 0:
+                msg = f"PowerWriteValueIndex failed for PCIe ASPM (AC={ret_ac}, DC={ret_dc})"
+                logger.error(msg)
+                return False, msg
+            if activate:
+                ret_act = powrprof.PowerSetActiveScheme(None, ctypes.byref(scheme))
+                if ret_act != 0:
+                    msg = f"PowerSetActiveScheme failed for PCIe ASPM (code={ret_act})"
+                    logger.warning(msg)
+                    return False, msg
+            logger.info(f"PCIe ASPM set to {val} for scheme {canonical_guid} (activate={activate})")
+            return True, f"PCIe ASPM установлен в {val}"
+        except Exception as e:
+            msg = f"Exception setting PCIe ASPM: {e}"
+            logger.error(msg)
+            return False, msg
+
+    @classmethod
+    def get_pcie_aspm(cls, scheme_guid: Optional[str] = None) -> Optional[int]:
+        """Reads PCIe ASPM value (AC) for scheme."""
+        if powrprof is None:
+            return None
+        canonical_guid = cls.resolve_guid(scheme_guid) if scheme_guid else (cls.get_active_plan()[0] or cls.GUID_SAVER)
+        try:
+            scheme = GUID.from_string(canonical_guid)
+            subgroup = GUID.from_string(cls.GUID_PCIEXPRESS_SETTINGS_SUBGROUP)
+            aspm_setting = GUID.from_string(cls.GUID_ASPM_SETTING)
+            val_buf = wintypes.DWORD()
+            ret = powrprof.PowerReadACValueIndex(
+                None, ctypes.byref(scheme), ctypes.byref(subgroup), ctypes.byref(aspm_setting), ctypes.byref(val_buf)
+            )
+            return int(val_buf.value) if ret == 0 else None
+        except Exception as e:
+            logger.debug(f"Exception reading PCIe ASPM: {e}")
+            return None
+
+    @classmethod
+    def set_perf_epp(cls, percent: int, scheme_guid: Optional[str] = None, activate: bool = True) -> Tuple[bool, str]:
+        """
+        Sets Energy Performance Preference (EPP):
+          0   - Maximum Performance (0% energy saving preference)
+          50  - Balanced
+          100 - Maximum Energy Savings (100% energy saving preference)
+        """
+        if powrprof is None:
+            return False, "powrprof.dll is not available"
+        canonical_guid = cls.resolve_guid(scheme_guid) if scheme_guid else (cls.get_active_plan()[0] or cls.GUID_SAVER)
+        val = max(0, min(100, int(percent)))
+        try:
+            scheme = GUID.from_string(canonical_guid)
+            subgroup = GUID.from_string(cls.GUID_PROCESSOR_SETTINGS_SUBGROUP)
+            epp_setting = GUID.from_string(cls.GUID_PERF_ENERGY_PREF_ENERGY_SAVING)
+            ret_ac = powrprof.PowerWriteACValueIndex(None, ctypes.byref(scheme), ctypes.byref(subgroup), ctypes.byref(epp_setting), val)
+            ret_dc = powrprof.PowerWriteDCValueIndex(None, ctypes.byref(scheme), ctypes.byref(subgroup), ctypes.byref(epp_setting), val)
+            if ret_ac != 0 or ret_dc != 0:
+                msg = f"PowerWriteValueIndex failed for PERFEPP (AC={ret_ac}, DC={ret_dc})"
+                logger.error(msg)
+                return False, msg
+            if activate:
+                ret_act = powrprof.PowerSetActiveScheme(None, ctypes.byref(scheme))
+                if ret_act != 0:
+                    msg = f"PowerSetActiveScheme failed for PERFEPP (code={ret_act})"
+                    logger.warning(msg)
+                    return False, msg
+            logger.info(f"PERFEPP set to {val}% for scheme {canonical_guid} (activate={activate})")
+            return True, f"PERFEPP установлен в {val}%"
+        except Exception as e:
+            msg = f"Exception setting PERFEPP: {e}"
+            logger.error(msg)
+            return False, msg
+
+    @classmethod
+    def get_perf_epp(cls, scheme_guid: Optional[str] = None) -> Optional[int]:
+        """Reads PERFEPP value (AC) for scheme."""
+        if powrprof is None:
+            return None
+        canonical_guid = cls.resolve_guid(scheme_guid) if scheme_guid else (cls.get_active_plan()[0] or cls.GUID_SAVER)
+        try:
+            scheme = GUID.from_string(canonical_guid)
+            subgroup = GUID.from_string(cls.GUID_PROCESSOR_SETTINGS_SUBGROUP)
+            epp_setting = GUID.from_string(cls.GUID_PERF_ENERGY_PREF_ENERGY_SAVING)
+            val_buf = wintypes.DWORD()
+            ret = powrprof.PowerReadACValueIndex(
+                None, ctypes.byref(scheme), ctypes.byref(subgroup), ctypes.byref(epp_setting), ctypes.byref(val_buf)
+            )
+            return int(val_buf.value) if ret == 0 else None
+        except Exception as e:
+            logger.debug(f"Exception reading PERFEPP: {e}")
+            return None
+
+    @classmethod
+    def apply_deep_idle_power_tweaks(cls, scheme_guid: Optional[str] = None) -> bool:
+        """
+        Batch-applies Deep Idle hardware power optimizations:
+          - PCIe ASPM = 2 (Maximum Power Savings / D3Cold link state)
+          - PERFEPP = 100% (Maximum Energy Savings)
+        Single PowerSetActiveScheme activation call for maximum speed (< 3 ms).
+        """
+        if powrprof is None:
+            return False
+        canonical_guid = cls.resolve_guid(scheme_guid) if scheme_guid else cls.GUID_SAVER
+        try:
+            ok1, _ = cls.set_pcie_aspm(cls.ASPM_MAX_POWER_SAVINGS, canonical_guid, activate=False)
+            ok2, _ = cls.set_perf_epp(100, canonical_guid, activate=False)
+            scheme = GUID.from_string(canonical_guid)
+            ret = powrprof.PowerSetActiveScheme(None, ctypes.byref(scheme))
+            if ok1 and ok2 and ret == 0:
+                logger.info(f"Deep Idle power tweaks applied batch to {canonical_guid}")
+                return True
+            logger.warning(f"Deep Idle power tweaks partial/failed (aspm={ok1}, epp={ok2}, ret={ret})")
+            return False
+        except Exception as e:
+            logger.error(f"Error applying Deep Idle power tweaks: {e}")
+            return False
+
+    @classmethod
+    def restore_normal_power_tweaks(cls, scheme_guid: Optional[str] = None) -> bool:
+        """
+        Restores normal power settings upon exiting Deep Idle:
+          - PCIe ASPM = 1 (Moderate) or 0
+          - PERFEPP = 50% (Balanced) or 0 (High Perf)
+        """
+        if powrprof is None:
+            return False
+        canonical_guid = cls.resolve_guid(scheme_guid) if scheme_guid else (cls.get_active_plan()[0] or cls.GUID_BALANCED)
+        try:
+            if canonical_guid.lower() == cls.GUID_HIGH.lower():
+                ok1, _ = cls.set_pcie_aspm(cls.ASPM_OFF, canonical_guid, activate=False)
+                ok2, _ = cls.set_perf_epp(0, canonical_guid, activate=False)
+            elif canonical_guid.lower() == cls.GUID_SAVER.lower():
+                ok1, _ = cls.set_pcie_aspm(cls.ASPM_MAX_POWER_SAVINGS, canonical_guid, activate=False)
+                ok2, _ = cls.set_perf_epp(80, canonical_guid, activate=False)
+            else:
+                ok1, _ = cls.set_pcie_aspm(cls.ASPM_MODERATE, canonical_guid, activate=False)
+                ok2, _ = cls.set_perf_epp(50, canonical_guid, activate=False)
+            scheme = GUID.from_string(canonical_guid)
+            ret = powrprof.PowerSetActiveScheme(None, ctypes.byref(scheme))
+            if ok1 and ok2 and ret == 0:
+                logger.info(f"Normal power tweaks restored batch to {canonical_guid}")
+                return True
+            logger.warning(f"Normal power tweaks restore partial/failed (aspm={ok1}, epp={ok2}, ret={ret})")
+            return False
+        except Exception as e:
+            logger.error(f"Error restoring normal power tweaks: {e}")
+            return False
 
 
 def main():

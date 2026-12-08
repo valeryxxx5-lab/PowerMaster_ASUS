@@ -35,13 +35,23 @@ class TestSettingsAndTrayTZ28(unittest.TestCase):
     def setUp(self):
         import tkinter as tk
         from settings_dialog import SettingsWindow
-        tk._default_root = None
+        if getattr(tk, "_default_root", None) is not None:
+            try:
+                tk._default_root.destroy()
+            except Exception:
+                pass
+            tk._default_root = None
         SettingsWindow._instance = None
 
     def tearDown(self):
         import tkinter as tk
         from settings_dialog import SettingsWindow
-        tk._default_root = None
+        if getattr(tk, "_default_root", None) is not None:
+            try:
+                tk._default_root.destroy()
+            except Exception:
+                pass
+            tk._default_root = None
         SettingsWindow._instance = None
 
     def test_1_create_no_window_constant_value(self):
@@ -144,7 +154,13 @@ class TestSettingsAndTrayTZ28(unittest.TestCase):
         self.assertEqual(win.ui_scale_var.get(), 1.5)
         self.assertEqual(win.ui_theme_var.get(), "clean_minimalist")
         # Уничтожаем окно после успешной валидации
+        try:
+            win.root.update_idletasks()
+        except Exception:
+            pass
         win.root.destroy()
+        if hasattr(tk, "_default_root"):
+            tk._default_root = None
         SettingsWindow._instance = None
 
     def test_7_config_writable_dir_and_persistence(self):
@@ -216,7 +232,7 @@ class TestSettingsAndTrayTZ28(unittest.TestCase):
                 None,
                 "runas",
                 'C:\\Program Files\\PowerMaster_ASUS\\PowerMaster_ASUS.exe',
-                "",
+                "--tray",
                 'C:\\Program Files\\PowerMaster_ASUS',
                 1,
             )
@@ -299,6 +315,109 @@ class TestSettingsAndTrayTZ28(unittest.TestCase):
 
             img = IconGenerator.create_icon_image(app._current_plan_guid, app._is_ac, style="style_d")
             self.assertIsNotNone(img)
+
+    def test_13_settings_window_on_close_toplevel_does_not_quit_mainloop(self):
+        """
+        Тест 13 (F-01/F-02): Проверка безопасного закрытия SettingsWindow.
+        Дочерний Toplevel обязан вызывать только destroy() и НЕ прерывать глобальный Tcl mainloop.
+        Автономный Tk обязан вызывать quit() и destroy().
+        """
+        from settings_dialog import SettingsWindow
+        import tkinter as tk
+
+        # 1. Сценарий Toplevel (дочернее окно к Дашборду)
+        mock_toplevel = MagicMock(spec=tk.Toplevel)
+        win_toplevel = SettingsWindow.__new__(SettingsWindow, MagicMock())
+        win_toplevel.root = mock_toplevel
+        SettingsWindow._instance = win_toplevel
+
+        win_toplevel._on_close()
+        self.assertIsNone(SettingsWindow._instance)
+        mock_toplevel.quit.assert_not_called()
+        mock_toplevel.destroy.assert_called_once()
+
+        # 2. Сценарий автономного окна Tk
+        mock_tk = MagicMock(spec=tk.Tk)
+        win_tk = SettingsWindow.__new__(SettingsWindow, MagicMock())
+        win_tk.root = mock_tk
+        SettingsWindow._instance = win_tk
+
+        win_tk._on_close()
+        self.assertIsNone(SettingsWindow._instance)
+        mock_tk.quit.assert_called_once()
+        mock_tk.destroy.assert_called_once()
+
+    def test_14_tray_show_tk_menu_auto_resurrect_when_instance_none(self):
+        """
+        Тест 14 (Уровень 2): Проверка авто-воскрешения prewarm_dashboard при мёртвом инстансе.
+        """
+        from tray_app import PowerMasterTrayApp
+        tray = PowerMasterTrayApp.__new__(PowerMasterTrayApp)
+        tray._tk_menu_anchor = MagicMock()
+        tray._watcher = MagicMock()
+
+        with patch("dashboard.DashboardWindow._instance", None), \
+             patch("dashboard.prewarm_dashboard") as mock_prewarm:
+            res = tray._show_tk_tray_menu()
+            self.assertFalse(res)
+            self.assertIsNone(tray._tk_menu_anchor)
+            mock_prewarm.assert_called_once()
+
+    def test_15_win32_dark_mode_menu_enforcement(self):
+        """
+        Тест 15 (Уровень 3): Проверка безопасного вызова ctypes ординалов uxtheme без TypeError.
+        """
+        from tray_app import enable_win32_dark_mode_menu
+        mock_uxtheme = MagicMock()
+        mock_set_app_mode = MagicMock()
+        mock_flush = MagicMock()
+        mock_uxtheme.__getitem__.side_effect = lambda ord_num: {
+            135: mock_set_app_mode,
+            136: mock_flush,
+            104: MagicMock(),
+        }.get(ord_num, MagicMock())
+
+        with patch("ctypes.WinDLL", return_value=mock_uxtheme):
+            enable_win32_dark_mode_menu()
+            mock_set_app_mode.assert_called_once_with(2)
+            mock_flush.assert_called_once()
+
+    def test_16_split_brain_config_prevention_in_program_files(self):
+        """
+        Тест 16: Проверка предотвращения Split-Brain Config.
+        Если .exe установлен в Program Files, get_app_data_dir() ВСЕГДА возвращает %APPDATA%,
+        даже если запущен с правами Администратора (_is_dir_writable == True).
+        """
+        import config
+        from pathlib import Path
+        pf_dir = Path(r"C:\Program Files\PowerMaster_ASUS")
+
+        with patch.object(config, "BASE_DIR", pf_dir), \
+             patch("sys.frozen", True, create=True), \
+             patch("config._is_dir_writable", return_value=True), \
+             patch.dict("os.environ", {"APPDATA": r"C:\Users\TestUser\AppData\Roaming"}):
+            self.assertTrue(config._is_program_files_install(pf_dir))
+            appdata_dir = config.get_app_data_dir()
+            self.assertEqual(appdata_dir, Path(r"C:\Users\TestUser\AppData\Roaming\PowerMaster_ASUS"))
+            self.assertNotEqual(appdata_dir, pf_dir)
+
+    def test_17_portable_mode_uses_base_dir_when_writable(self):
+        """
+        Тест 17: Проверка сохранения Portable-режима.
+        Если .exe (PowerMaster_ASUS_Portable.exe) запущен из папки вне Program Files (флешка, диск D:)
+        и папка доступна на запись, get_app_data_dir() возвращает BASE_DIR.
+        """
+        import config
+        from pathlib import Path
+        portable_dir = Path(r"D:\PortableApps\PowerMaster")
+
+        with patch.object(config, "BASE_DIR", portable_dir), \
+             patch("sys.frozen", True, create=True), \
+             patch("sys.executable", r"D:\PortableApps\PowerMaster\PowerMaster_ASUS_Portable.exe"), \
+             patch("config._is_dir_writable", return_value=True):
+            self.assertTrue(config.is_portable_mode(portable_dir))
+            appdata_dir = config.get_app_data_dir()
+            self.assertEqual(appdata_dir, portable_dir)
 
 if __name__ == "__main__":
     unittest.main()

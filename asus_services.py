@@ -139,6 +139,15 @@ class AsusServiceManager:
             return False, "Модуль win32service недоступен"
 
         stopped_list: List[str] = []
+        prev_start_types: Dict[str, int] = {}
+        try:
+            from config import config
+            existing_saved = config.get("asus_services_prev_start_types", {})
+            if isinstance(existing_saved, dict):
+                prev_start_types.update({str(k): int(v) for k, v in existing_saved.items()})
+        except Exception:
+            pass
+
         scm = None
         try:
             scm = win32service.OpenSCManager(None, None, win32service.SC_MANAGER_ALL_ACCESS)
@@ -150,8 +159,18 @@ class AsusServiceManager:
                         svc_name,
                         win32service.SERVICE_STOP
                         | win32service.SERVICE_CHANGE_CONFIG
-                        | win32service.SERVICE_QUERY_STATUS,
+                        | win32service.SERVICE_QUERY_STATUS
+                        | win32service.SERVICE_QUERY_CONFIG,
                     )
+                    # 0. Save original startup type if not already disabled
+                    try:
+                        cfg = win32service.QueryServiceConfig(h_svc)
+                        orig_start = int(cfg[1])
+                        if orig_start != win32service.SERVICE_DISABLED:
+                            prev_start_types[svc_name] = orig_start
+                    except Exception:
+                        pass
+
                     # 1. Change startup type to SERVICE_DISABLED
                     win32service.ChangeServiceConfig(
                         h_svc,
@@ -162,13 +181,15 @@ class AsusServiceManager:
                     )
                     # 2. If running, stop service and wait for SERVICE_STOPPED
                     status = win32service.QueryServiceStatus(h_svc)
-                    if status[1] != win32service.SERVICE_STOPPED:
+                    actually_stopped = (status[1] == win32service.SERVICE_STOPPED)
+                    if not actually_stopped:
                         try:
                             win32service.ControlService(h_svc, win32service.SERVICE_CONTROL_STOP)
                             for _ in range(15):
                                 time.sleep(0.1)
                                 cur_st = win32service.QueryServiceStatus(h_svc)
                                 if cur_st[1] == win32service.SERVICE_STOPPED:
+                                    actually_stopped = True
                                     break
                         except Exception as e:
                             winerr = getattr(e, "winerror", None) or (e.args[0] if e.args and isinstance(e.args[0], int) else None)
@@ -176,8 +197,9 @@ class AsusServiceManager:
                                 logger.debug(f"Service {svc_name} does not exist (WinError 1060)")
                             else:
                                 logger.warning(f"Failed to control service {svc_name}: {e}")
-                    stopped_list.append(svc_name)
-                    logger.info(f"Disabled and stopped conflicting ASUS service: {svc_name}")
+                    if actually_stopped:
+                        stopped_list.append(svc_name)
+                        logger.info(f"Disabled and stopped conflicting ASUS service: {svc_name}")
                 except Exception as e:
                     winerr = getattr(e, "winerror", None) or (e.args[0] if e.args and isinstance(e.args[0], int) else None)
                     if winerr == 1060:
@@ -199,10 +221,12 @@ class AsusServiceManager:
                 except Exception:
                     pass
 
-        # Sync ChargingRate in registry and apply direct ACPI IOCTL
+        # Persist original start types & sync ChargingRate
         try:
             from config import config
             from asus_battery import AsusBatteryController
+            if prev_start_types:
+                config.set("asus_services_prev_start_types", prev_start_types)
             AsusBatteryController._sync_registry(config.battery_charge_limit)
             AsusBatteryController.set_charge_limit_direct(config.battery_charge_limit)
         except Exception as e:
@@ -214,12 +238,21 @@ class AsusServiceManager:
 
     @classmethod
     def enable_conflicting_services(cls) -> Tuple[bool, str]:
-        """Restores ASUS services to SERVICE_AUTO_START and starts them."""
+        """Restores ASUS services to their saved startup types (or SERVICE_AUTO_START) and starts them."""
         if not is_admin():
             return cls._run_elevated_cli("--enable-asus-services")
 
         if not HAS_WIN32SERVICE:
             return False, "Модуль win32service недоступен"
+
+        prev_start_types: Dict[str, int] = {}
+        try:
+            from config import config
+            saved = config.get("asus_services_prev_start_types", {})
+            if isinstance(saved, dict):
+                prev_start_types = {str(k): int(v) for k, v in saved.items()}
+        except Exception:
+            pass
 
         started_list: List[str] = []
         scm = None
@@ -235,10 +268,11 @@ class AsusServiceManager:
                         | win32service.SERVICE_CHANGE_CONFIG
                         | win32service.SERVICE_QUERY_STATUS,
                     )
+                    target_start = prev_start_types.get(svc_name, win32service.SERVICE_AUTO_START)
                     win32service.ChangeServiceConfig(
                         h_svc,
                         win32service.SERVICE_NO_CHANGE,
-                        win32service.SERVICE_AUTO_START,
+                        target_start,
                         win32service.SERVICE_NO_CHANGE,
                         None, None, 0, None, None, None, None,
                     )

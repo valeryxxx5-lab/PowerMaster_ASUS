@@ -35,8 +35,44 @@ from config import (
 )
 from power_plan import PowerPlanManager
 from power_watcher import PowerWatcher
+from i18n import tr, get_lang, get_plan_name
 
 logger = logging.getLogger("PowerMaster.Tray")
+
+
+def enable_win32_dark_mode_menu() -> None:
+    """Форсирует отрисовку стандартных Win32 Popup Menu (TrackPopupMenuEx) в тёмной теме (Win10 1903+ / Win11)."""
+    if sys.platform != "win32":
+        return
+    try:
+        uxtheme = ctypes.WinDLL("uxtheme")
+        # Ordinal 135: SetPreferredAppMode(AllowDark=1, ForceDark=2)
+        try:
+            set_app_mode = uxtheme[135]
+            set_app_mode.argtypes = [ctypes.c_int]
+            set_app_mode.restype = ctypes.c_int
+            set_app_mode(2)
+        except Exception:
+            pass
+        # Ordinal 136: FlushMenuThemes() — сбрасывает кэш светлой темы Win32-меню
+        try:
+            flush_menu = uxtheme[136]
+            flush_menu.argtypes = []
+            flush_menu.restype = None
+            flush_menu()
+        except Exception:
+            pass
+        # Ordinal 104: RefreshImmersiveColorPolicyState()
+        try:
+            refresh_colors = uxtheme[104]
+            refresh_colors.argtypes = []
+            refresh_colors.restype = None
+            refresh_colors()
+        except Exception:
+            pass
+    except Exception as e:
+        logger.debug(f"Win32 dark mode enforcement skipped: {e}")
+
 
 
 class IconGenerator:
@@ -147,12 +183,14 @@ class IconGenerator:
 
 class PowerMasterTrayApp:
     """System Tray GUI and event loop for PowerMaster."""
+    _active_instances: set = set()
 
     def __init__(
         self,
         on_restart_release_mutex: Optional[Callable[[], None]] = None,
         auto_open_dashboard: bool = False,
     ):
+        PowerMasterTrayApp._active_instances.add(self)
         self._on_restart_release_mutex = on_restart_release_mutex
         self._auto_open_dashboard = auto_open_dashboard
         self._is_running = True
@@ -201,9 +239,57 @@ class PowerMasterTrayApp:
         except Exception as e:
             logger.debug(f"Failed to enforce battery limit on init: {e}")
 
-        self._start_update_checker()
-        self._start_ipc_listener()
-        self._prewarm_dashboard()
+        if not (os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules or "unittest" in sys.modules):
+            self._start_update_checker()
+            self._start_ipc_listener()
+            self._prewarm_dashboard()
+
+    @staticmethod
+    def _create_sddl_event(event_name: str, sddl: str):
+        """Creates a Win32 event with explicit SDDL security descriptor, freeing PSECURITY_DESCRIPTOR in finally."""
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+        advapi32 = getattr(ctypes.windll, "advapi32", None)
+
+        class SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        kernel32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateEventW.restype = wintypes.HANDLE
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        p_sd = ctypes.c_void_p()
+        sa_ptr = None
+        if advapi32 is not None and hasattr(advapi32, "ConvertStringSecurityDescriptorToSecurityDescriptorW"):
+            try:
+                advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+                    wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG)
+                ]
+                advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+                if advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(p_sd), None) and p_sd.value:
+                    sa = SECURITY_ATTRIBUTES()
+                    sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
+                    sa.lpSecurityDescriptor = p_sd.value
+                    sa.bInheritHandle = False
+                    sa_ptr = ctypes.byref(sa)
+            except Exception:
+                p_sd = ctypes.c_void_p()
+                sa_ptr = None
+
+        try:
+            return kernel32.CreateEventW(sa_ptr, False, False, event_name)
+        finally:
+            if p_sd.value:
+                try:
+                    kernel32.LocalFree(p_sd)
+                except Exception:
+                    pass
 
     def _start_ipc_listener(self) -> None:
         """Listens for external activation events (e.g. shortcut clicked while running) to lift Dashboard or quit."""
@@ -212,14 +298,14 @@ class PowerMasterTrayApp:
                 import ctypes
                 from ctypes import wintypes
                 kernel32 = ctypes.windll.kernel32
-                kernel32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
-                kernel32.CreateEventW.restype = wintypes.HANDLE
                 kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
                 kernel32.WaitForSingleObject.restype = wintypes.DWORD
                 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
                 kernel32.CloseHandle.restype = wintypes.BOOL
 
-                h_event = kernel32.CreateEventW(None, False, False, "Local\\PowerMaster_ASUS_ShowDashboard_Event")
+                # Medium IL -> High IL: allow Interactive Users (IU) EVENT_MODIFY_STATE (0x0002) with Medium Mandatory Label
+                show_sddl = "D:(A;;0x001F0003;;;BA)(A;;0x001F0003;;;SY)(A;;0x0002;;;IU)S:(ML;;NW;;;ME)"
+                h_event = self._create_sddl_event("Local\\PowerMaster_ASUS_ShowDashboard_Event", show_sddl)
                 if not h_event:
                     return
                 try:
@@ -241,14 +327,14 @@ class PowerMasterTrayApp:
                 import ctypes
                 from ctypes import wintypes
                 kernel32 = ctypes.windll.kernel32
-                kernel32.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
-                kernel32.CreateEventW.restype = wintypes.HANDLE
                 kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
                 kernel32.WaitForSingleObject.restype = wintypes.DWORD
                 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
                 kernel32.CloseHandle.restype = wintypes.BOOL
 
-                h_shutdown = kernel32.CreateEventW(None, False, False, "Local\\PowerMaster_ASUS_Shutdown_Event")
+                # Shutdown_Event strictly High IL (BA/SY)
+                shutdown_sddl = "D:(A;;0x001F0003;;;BA)(A;;0x001F0003;;;SY)"
+                h_shutdown = self._create_sddl_event("Local\\PowerMaster_ASUS_Shutdown_Event", shutdown_sddl)
                 if not h_shutdown:
                     return
                 try:
@@ -292,7 +378,7 @@ class PowerMasterTrayApp:
         def _check_loop():
             import time
             time.sleep(15)
-            while getattr(self._watcher, "_running", True):
+            while getattr(self, "_is_running", True):
                 try:
                     now = time.time()
                     if config.check_updates_daily and (now - config.last_update_check >= 86400):
@@ -387,10 +473,13 @@ class PowerMasterTrayApp:
             )
             self._icon.icon = new_img
 
-            active_name = PLAN_NAMES.get((self._current_plan_guid or "").lower(), "План")
-            mode_tag = " (Ручной)" if self._watcher.has_manual_override else ""
-            upd_tag = "\n⚡ Доступно обновление!" if self._has_available_update else ""
-            self._icon.title = f"{APP_TITLE}\nПлан: {active_name}{mode_tag}\nСеть: {'AC (220V)' if is_ac else 'Батарея'}{upd_tag}"
+            curr_lang = get_lang(config)
+            active_name = get_plan_name(self._current_plan_guid, lang=curr_lang)
+            mode_tag = tr("tray_tooltip_manual", lang=curr_lang) if self._watcher.has_manual_override else ""
+            upd_tag = f"\n{tr('tray_update_available', lang=curr_lang, tag='')}" if self._has_available_update else ""
+            plan_word = tr("tray_tooltip_plan", lang=curr_lang)
+            power_status_word = tr("tray_tooltip_ac", lang=curr_lang) if is_ac else tr("tray_tooltip_dc", lang=curr_lang)
+            self._icon.title = f"{APP_TITLE}\n{plan_word}: {active_name}{mode_tag}\n{power_status_word}{upd_tag}"
         except Exception as e:
             logger.debug(f"Pystray icon/title update suppressed: {e}")
 
@@ -419,7 +508,7 @@ class PowerMasterTrayApp:
             logger.error(f"Error opening settings window: {e}")
 
     def _on_settings_saved(self, new_data: dict) -> None:
-        logger.info("Settings updated via GUI, refreshing tray...")
+        logger.info("Settings updated via GUI, refreshing tray and dashboard...")
         self.update_icon()
         if self._icon:
             self._icon.menu = self.build_menu()
@@ -427,11 +516,15 @@ class PowerMasterTrayApp:
             AsusBatteryController.set_charge_limit_elevated(new_data["battery_charge_limit"])
         try:
             from dashboard import DashboardWindow
-            if DashboardWindow._instance is not None:
-                if "ui_theme" in new_data:
-                    DashboardWindow._instance.root.after(0, lambda: DashboardWindow._instance.set_theme(new_data["ui_theme"]))
-                if "ui_scale" in new_data:
-                    DashboardWindow._instance.root.after(0, lambda: DashboardWindow._instance.set_scale(float(new_data["ui_scale"])))
+            inst = DashboardWindow._instance
+            if inst is not None and getattr(inst, "root", None) is not None:
+                def _sync_dash():
+                    if "ui_theme" in new_data:
+                        inst.set_theme(new_data["ui_theme"])
+                    if "ui_scale" in new_data:
+                        inst.set_scale(float(new_data["ui_scale"]))
+                    inst.reload_language()
+                inst.root.after(0, _sync_dash)
         except Exception as e:
             logger.debug(f"Error syncing settings to dashboard: {e}")
 
@@ -453,7 +546,7 @@ class PowerMasterTrayApp:
         config.auto_switching_enabled = True
         logger.info("Resumed automatic rules from tray menu.")
         if self._icon and config.notify_on_plan_change:
-            self._icon.notify("Авто-режим возобновлен. Динамические правила активны.", title=APP_TITLE)
+            self._icon.notify(tr("toast_auto_resumed", cfg_obj=config), title=APP_TITLE)
         self.update_icon()
 
     # --- Battery Limit Handlers ---
@@ -462,9 +555,7 @@ class PowerMasterTrayApp:
 
     def _set_limit_action(self, limit: int) -> None:
         logger.info(f"User requested battery charge limit: {limit}%")
-        ok, msg = AsusBatteryController.set_charge_limit_direct(limit)
-        if not ok:
-            ok, msg = AsusBatteryController.set_charge_limit_elevated(limit)
+        ok, msg = AsusBatteryController.set_charge_limit_elevated(limit)
         if ok:
             config.battery_charge_limit = limit
             config.save()
@@ -513,8 +604,11 @@ class PowerMasterTrayApp:
         if self._icon:
             self._icon.menu = self.build_menu()
         if self._icon and config.notify_on_plan_change:
-            names = {"standard": "Стандартный", "large": "Крупный", "huge": "Большой"}
-            self._icon.notify(f"Размер текста меню: {names.get(mode, mode)}", title=APP_TITLE)
+            lang = get_lang(config)
+            name_key = f"scale_mode_{mode}"
+            mode_name = tr(name_key, default=mode, lang=lang)
+            msg = tr("toast_menu_scale", lang=lang, mode=mode_name)
+            self._icon.notify(msg, title=APP_TITLE)
 
     def _is_ui_theme_checked(self, theme_key: str) -> bool:
         return getattr(config, "ui_theme", "oled_contrast") == theme_key
@@ -532,13 +626,17 @@ class PowerMasterTrayApp:
         if self._icon:
             self._icon.menu = self.build_menu()
         if self._icon and config.notify_on_plan_change:
-            names = {
-                "oled_contrast": "High-Contrast OLED (Чёрная)",
-                "cyber_dark": "TUF Cyber Dark (Тёмная)",
-                "clean_minimalist": "Clean Minimalist (Графит)",
-                "light": "Светлая",
+            lang = get_lang(config)
+            theme_key_map = {
+                "oled_contrast": "tray_theme_oled",
+                "cyber_dark": "tray_theme_cyber",
+                "clean_minimalist": "tray_theme_minimal",
+                "light": "ui_theme_light",
             }
-            self._icon.notify(f"Тема оформления: {names.get(theme_key, theme_key)}", title=APP_TITLE)
+            theme_name_key = theme_key_map.get(theme_key, f"tray_theme_{theme_key}")
+            theme_name = tr(theme_name_key, default=theme_key, lang=lang)
+            msg = tr("toast_ui_theme", lang=lang, theme=theme_name)
+            self._icon.notify(msg, title=APP_TITLE)
 
     # --- Toggle Handlers ---
     def _is_auto_switching_checked(self) -> bool:
@@ -552,8 +650,10 @@ class PowerMasterTrayApp:
             config.manual_override_guid = None
         logger.info(f"Auto-switching toggled to: {new_val}")
         if self._icon and config.notify_on_plan_change:
-            status = "ВКЛЮЧЕНО" if new_val else "ПАУЗА (Ручной режим)"
-            self._icon.notify(f"Авто-переключение планов: {status}", title=APP_TITLE)
+            lang = get_lang(config)
+            st_text = tr("status_enabled" if new_val else "status_paused_manual", lang=lang)
+            msg = tr("toast_auto_switch", lang=lang, status=st_text)
+            self._icon.notify(msg, title=APP_TITLE)
         if self._icon:
             self._icon.menu = self.build_menu()
         self.update_icon()
@@ -570,9 +670,11 @@ class PowerMasterTrayApp:
         if ok:
             config.windows_energy_saver_manual = new_val
         logger.info(f"Windows Energy Saver toggled via tray to: {new_val} (ok={ok})")
-        if self._icon and config.notify_on_plan_change:
-            status = "ВКЛЮЧЕНО" if new_val else "ОТКЛЮЧЕНО"
-            self._icon.notify(f"Энергосбережение Windows: {status}", title=APP_TITLE)
+        if ok and self._icon and config.notify_on_plan_change:
+            lang = get_lang(config)
+            st_text = tr("status_enabled" if new_val else "status_disabled", lang=lang)
+            msg = tr("toast_energy_saver", lang=lang, status=st_text)
+            self._icon.notify(msg, title=APP_TITLE)
         if self._icon:
             self._icon.menu = self.build_menu()
         try:
@@ -596,7 +698,7 @@ class PowerMasterTrayApp:
         if self._icon:
             # Show single confirmation toast if user explicitly turned notifications ON
             if new_val:
-                self._icon.notify("Всплывающие уведомления включены.", title=APP_TITLE)
+                self._icon.notify(tr("toast_notifications_on", cfg_obj=config), title=APP_TITLE)
         self.update_icon()
 
     def _get_autostart_mode(self) -> str:
@@ -642,15 +744,8 @@ class PowerMasterTrayApp:
             self._icon.menu = self.build_menu()
 
     def _restart_as_admin(self) -> None:
-        """Relaunches PowerMaster with elevated Administrator privileges."""
+        """Relaunches PowerMaster with elevated Administrator privileges (preserving mutex on UAC cancel)."""
         logger.info("Restarting PowerMaster as Administrator via UAC...")
-
-        # Release single instance mutex prior to launching elevated instance
-        if self._on_restart_release_mutex:
-            try:
-                self._on_restart_release_mutex()
-            except Exception as e:
-                logger.debug(f"Error releasing mutex on restart: {e}")
 
         try:
             if getattr(sys, "frozen", False):
@@ -658,7 +753,7 @@ class PowerMasterTrayApp:
                     None,
                     "runas",
                     sys.executable,
-                    "",
+                    "--tray",
                     os.path.dirname(sys.executable),
                     1,  # SW_SHOWNORMAL
                 )
@@ -675,7 +770,7 @@ class PowerMasterTrayApp:
                     None,
                     "runas",
                     pythonw_exe,
-                    f'"{launcher_path}"',
+                    f'"{launcher_path}" --tray',
                     os.path.dirname(launcher_path),
                     1,  # SW_SHOWNORMAL
                 )
@@ -684,20 +779,36 @@ class PowerMasterTrayApp:
             except (ValueError, TypeError):
                 ret_code = 42
             if ret_code > 32:
+                if self._on_restart_release_mutex:
+                    try:
+                        self._on_restart_release_mutex()
+                    except Exception as e:
+                        logger.debug(f"Error releasing mutex on restart: {e}")
                 self._quit_action()
             else:
-                logger.warning(f"UAC elevation cancelled or failed (code {ret})")
+                logger.warning(f"UAC elevation cancelled or failed (code {ret}); keeping mutex and running instance.")
         except Exception as e:
             logger.error(f"Failed to elevate process: {e}")
 
     def _quit_action(self) -> None:
         logger.info("Exiting PowerMaster...")
+        PowerMasterTrayApp._active_instances.discard(self)
         self._is_running = False
+        try:
+            from asus_battery import AsusBatteryController
+            AsusBatteryController.set_charge_limit_direct(config.battery_charge_limit, fast_ioctl_only=True)
+        except Exception:
+            pass
         try:
             from dashboard import close_dashboard_permanently
             close_dashboard_permanently()
         except Exception as e:
             logger.debug(f"Error closing dashboard on quit: {e}")
+        try:
+            from gui_host import GuiHostThread
+            GuiHostThread.shutdown()
+        except Exception:
+            pass
         self._watcher.stop()
         if self._icon:
             self._icon.visible = False
@@ -710,7 +821,9 @@ class PowerMasterTrayApp:
 
     def build_menu(self) -> Menu:
         """Builds the comprehensive tray context menu."""
-        admin_status = " (Админ)" if is_admin() else " (Обычные права)"
+        curr_lang = get_lang(config)
+        status_rights = tr("tray_rights_admin", lang=curr_lang) if is_admin() else tr("tray_rights_user", lang=curr_lang)
+        admin_status = f" ({status_rights})"
         menu_size = getattr(config, "tray_menu_text_size", "standard")
 
         def _fmt(text: str) -> str:
@@ -725,7 +838,7 @@ class PowerMasterTrayApp:
         if self._has_available_update and self._latest_release_info:
             items.append(
                 MenuItem(
-                    _fmt(f"🚀 Доступно обновление {self._latest_release_info.tag_name}!"),
+                    _fmt(tr("tray_update_available", lang=curr_lang, tag=self._latest_release_info.tag_name)),
                     self._open_updater_action,
                 )
             )
@@ -734,86 +847,81 @@ class PowerMasterTrayApp:
         items.extend([
             # Dashboard (Primary LMB action: default=True)
             MenuItem(
-                _fmt("📊 Панель управления"),
+                _fmt(tr("tray_dashboard", lang=curr_lang)),
                 self._open_dashboard_action,
                 default=True,
             ),
             MenuItem(
-                _fmt("⚙️ Настройки..."),
+                _fmt(tr("tray_settings", lang=curr_lang)),
                 self._open_settings_action,
             ),
             MenuItem(
-                _fmt("🎨 Стиль и размер иконки"),
+                _fmt(tr("tray_icon_style", lang=curr_lang)),
                 Menu(
                     MenuItem(
-                        "🔲 Огромная (Сплошная плитка) [100% слота]",
+                        tr("tray_icon_tile", lang=curr_lang),
                         lambda: self._set_icon_style_action("style_tile"),
                         checked=lambda item: self._is_icon_style_checked("style_tile"),
                     ),
                     MenuItem(
-                        "🚀 Увеличенный силуэт (Скорость)",
+                        tr("tray_icon_speed", lang=curr_lang),
                         lambda: self._set_icon_style_action("style_d"),
                         checked=lambda item: self._is_icon_style_checked("style_d"),
                     ),
                     MenuItem(
-                        "⚡ Неоновое кольцо с молнией",
+                        tr("tray_icon_ring", lang=curr_lang),
                         lambda: self._set_icon_style_action("style_a"),
                         checked=lambda item: self._is_icon_style_checked("style_a"),
                     ),
                     MenuItem(
-                        "🔋 Индикатор батареи",
+                        tr("tray_icon_battery", lang=curr_lang),
                         lambda: self._set_icon_style_action("style_b"),
                         checked=lambda item: self._is_icon_style_checked("style_b"),
                     ),
                     MenuItem(
-                        "🛡️ Щит ASUS TUF",
+                        tr("tray_icon_shield", lang=curr_lang),
                         lambda: self._set_icon_style_action("style_c"),
                         checked=lambda item: self._is_icon_style_checked("style_c"),
                     ),
                 ),
             ),
             MenuItem(
-                _fmt("🔍 Размер текста меню"),
+                _fmt(tr("tray_text_size", lang=curr_lang)),
                 Menu(
                     MenuItem(
-                        "• Стандартный",
+                        f"• {tr('tray_text_standard', lang=curr_lang)}",
                         lambda: self._set_tray_menu_size_action("standard"),
                         checked=lambda item: self._is_tray_menu_size_checked("standard"),
                     ),
                     MenuItem(
-                        "• Крупный",
+                        f"• {tr('tray_text_large', lang=curr_lang)}",
                         lambda: self._set_tray_menu_size_action("large"),
                         checked=lambda item: self._is_tray_menu_size_checked("large"),
                     ),
                     MenuItem(
-                        "• Большой",
+                        f"• {tr('tray_text_huge', lang=curr_lang)}",
                         lambda: self._set_tray_menu_size_action("huge"),
                         checked=lambda item: self._is_tray_menu_size_checked("huge"),
                     ),
                 ),
             ),
             MenuItem(
-                _fmt("🎨 Тема оформления"),
+                _fmt(tr("tray_theme", lang=curr_lang)),
                 Menu(
                     MenuItem(
-                        "• High-Contrast OLED (Чёрная)",
+                        f"• {tr('tray_theme_oled', lang=curr_lang)}",
                         lambda: self._set_ui_theme_action("oled_contrast"),
                         checked=lambda item: self._is_ui_theme_checked("oled_contrast"),
                     ),
                     MenuItem(
-                        "• TUF Cyber Dark (Тёмная)",
+                        f"• {tr('tray_theme_cyber', lang=curr_lang)}",
                         lambda: self._set_ui_theme_action("cyber_dark"),
                         checked=lambda item: self._is_ui_theme_checked("cyber_dark"),
                     ),
                     MenuItem(
-                        "• Clean Minimalist (Графит)",
+                        f"• {tr('tray_theme_minimal', lang=curr_lang)}",
                         lambda: self._set_ui_theme_action("clean_minimalist"),
                         checked=lambda item: self._is_ui_theme_checked("clean_minimalist"),
-                    ),
-                    MenuItem(
-                        "• Светлая",
-                        lambda: self._set_ui_theme_action("light"),
-                        checked=lambda item: self._is_ui_theme_checked("light"),
                     ),
                 ),
             ),
@@ -827,22 +935,22 @@ class PowerMasterTrayApp:
             Menu.SEPARATOR,
             # Power Plan Selection (Locked when Auto-switching is active)
             MenuItem(
-                lambda item: "Планы питания (Управляется Авто)" if config.auto_switching_enabled else "Планы питания (Ручной выбор)",
+                lambda item: tr("tray_power_plans", lang=get_lang(config), mode=tr("tray_power_plans_auto", lang=get_lang(config)) if config.auto_switching_enabled else tr("tray_power_plans_manual", lang=get_lang(config))),
                 Menu(
                     MenuItem(
-                        f"⚡ {PLAN_NAMES[GUID_HIGH_PERFORMANCE]}",
+                        f"⚡ {get_plan_name(GUID_HIGH_PERFORMANCE, lang=curr_lang)}",
                         lambda: self._set_plan_action(GUID_HIGH_PERFORMANCE),
                         checked=lambda item: self._is_plan_checked(GUID_HIGH_PERFORMANCE),
                         enabled=lambda item: not config.auto_switching_enabled,
                     ),
                     MenuItem(
-                        f"⚖️ {PLAN_NAMES[GUID_BALANCED]}",
+                        f"⚖️ {get_plan_name(GUID_BALANCED, lang=curr_lang)}",
                         lambda: self._set_plan_action(GUID_BALANCED),
                         checked=lambda item: self._is_plan_checked(GUID_BALANCED),
                         enabled=lambda item: not config.auto_switching_enabled,
                     ),
                     MenuItem(
-                        f"🍃 {PLAN_NAMES[GUID_POWER_SAVER]}",
+                        f"🍃 {get_plan_name(GUID_POWER_SAVER, lang=curr_lang)}",
                         lambda: self._set_plan_action(GUID_POWER_SAVER),
                         checked=lambda item: self._is_plan_checked(GUID_POWER_SAVER),
                         enabled=lambda item: not config.auto_switching_enabled,
@@ -851,26 +959,26 @@ class PowerMasterTrayApp:
                 enabled=lambda item: not config.auto_switching_enabled,
             ),
             MenuItem(
-                "🔄 Возобновить авто-режим",
+                tr("btn_resume_auto_footer", lang=curr_lang),
                 self._resume_auto_action,
                 visible=lambda item: (not config.auto_switching_enabled) or bool(self._watcher.has_manual_override) or bool(config.manual_override_guid),
             ),
             # ASUS Battery Charge Limit Submenu
             MenuItem(
-                "Лимит заряда батареи (ASUS WMI)",
+                tr("tray_battery_limit", lang=curr_lang),
                 Menu(
                     MenuItem(
-                        "• 80% (Рекомендуемый: баланс долговечности)",
+                        "• 80% (Balanced)" if curr_lang == "en" else "• 80% (Рекомендуемый: баланс долговечности)",
                         lambda: self._set_limit_action(80),
                         checked=lambda item: self._is_limit_checked(80),
                     ),
                     MenuItem(
-                        "• 60% (Максимальная защита от износа)",
+                        "• 60% (Max protection)" if curr_lang == "en" else "• 60% (Максимальная защита от износа)",
                         lambda: self._set_limit_action(60),
                         checked=lambda item: self._is_limit_checked(60),
                     ),
                     MenuItem(
-                        "• 100% (Полная емкость)",
+                        "• 100% (Full capacity)" if curr_lang == "en" else "• 100% (Полная емкость)",
                         lambda: self._set_limit_action(100),
                         checked=lambda item: self._is_limit_checked(100),
                     ),
@@ -879,54 +987,54 @@ class PowerMasterTrayApp:
             Menu.SEPARATOR,
             # Automation Toggles
             MenuItem(
-                "Авто-переключение планов",
+                tr("tray_auto_switch", lang=curr_lang),
                 self._toggle_auto_switching,
                 checked=lambda item: self._is_auto_switching_checked(),
             ),
             MenuItem(
-                "🍃 Энергосбережение Windows",
+                tr("tray_energy_saver", lang=curr_lang),
                 self._toggle_energy_saver,
                 checked=lambda item: self._is_energy_saver_checked(),
             ),
             MenuItem(
-                "🔔 Всплывающие уведомления",
+                tr("tray_notifications", lang=curr_lang),
                 self._toggle_notifications,
                 checked=lambda item: self._is_notifications_checked(),
             ),
             MenuItem(
-                "🛡️ Автозапуск: От имени Администратора (без UAC)",
+                "🛡️ " + ("Autostart: Administrator (no UAC)" if curr_lang == "en" else "Автозапуск: От имени Администратора (без UAC)"),
                 self._toggle_autostart_admin,
                 checked=lambda item: self._get_autostart_mode() == "admin",
             ),
             MenuItem(
-                "👤 Автозапуск: Обычный (без прав Администратора)",
+                "👤 " + ("Autostart: Standard (User)" if curr_lang == "en" else "Автозапуск: Обычный (без прав Администратора)"),
                 self._toggle_autostart_user,
                 checked=lambda item: self._get_autostart_mode() == "user",
             ),
             Menu.SEPARATOR,
-            MenuItem("🔍 Проверить обновления...", self._check_updates_manual_action),
+            MenuItem(tr("tray_check_updates", lang=curr_lang), self._check_updates_manual_action),
             # Administrator Elevation & Status Section
             *(
                 [
                     MenuItem(
-                        "🛡️ Запущен с правами Администратора",
+                        tr("tray_running_admin", lang=curr_lang),
                         action=None,
                         enabled=False,
                     ),
                     MenuItem(
-                        "🔄 Перезапустить программу",
+                        tr("tray_restart", lang=curr_lang),
                         self._restart_as_admin,
                     ),
                 ]
                 if is_admin()
                 else [
                     MenuItem(
-                        "🛡️ Перезапустить с правами Администратора",
+                        tr("tray_restart_admin", lang=curr_lang),
                         self._restart_as_admin,
                     ),
                 ]
             ),
-            MenuItem("Выход", self._quit_action),
+            MenuItem(tr("tray_exit", lang=curr_lang), self._quit_action),
         ])
 
         return Menu(*items)
@@ -949,19 +1057,30 @@ class PowerMasterTrayApp:
 
     def _show_tk_tray_menu(self) -> bool:
         try:
-            from dashboard import DashboardWindow
+            from dashboard import DashboardWindow, prewarm_dashboard
             inst = DashboardWindow._instance
-            if inst is None or getattr(inst, "root", None) is None:
+            root = getattr(inst, "root", None) if inst is not None else None
+
+            if inst is None or root is None:
+                logger.warning("Dashboard root is unavailable for Tk tray menu. Triggering prewarm resurrection...")
+                self._tk_menu_anchor = None
+                prewarm_dashboard(self, config, getattr(self, "_watcher", None))
                 return False
 
-            import ctypes
             from ctypes import wintypes
             user32 = ctypes.windll.user32
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             x, y = int(pt.x), int(pt.y)
-            inst.root.after_idle(lambda: self._popup_tk_menu_on_gui(inst.root, x, y))
-            return True
+            try:
+                root.after_idle(lambda: self._popup_tk_menu_on_gui(root, x, y))
+                return True
+            except Exception as exc:
+                logger.warning(f"Dashboard Tcl loop unreachable ({exc}). Resurrecting prewarmed GUI...")
+                DashboardWindow._instance = None
+                self._tk_menu_anchor = None
+                prewarm_dashboard(self, config, getattr(self, "_watcher", None))
+                return False
         except Exception as e:
             logger.debug(f"Failed to show Tk tray menu: {e}")
             return False
@@ -1031,149 +1150,163 @@ class PowerMasterTrayApp:
                 bd=1,
             )
 
+        curr_lang = get_lang(config)
         if self._has_available_update and self._latest_release_info:
             menu.add_command(
-                label=f"🚀 Доступно обновление {self._latest_release_info.tag_name}!",
+                label=tr("tray_update_available", lang=curr_lang, tag=self._latest_release_info.tag_name),
                 command=self._open_updater_action,
             )
             menu.add_separator()
 
-        menu.add_command(label="📊 Панель управления", command=self._open_dashboard_action)
-        menu.add_command(label="⚙️ Настройки...", command=self._open_settings_action)
+        menu.add_command(label=tr("tray_dashboard", lang=curr_lang), command=self._open_dashboard_action)
+        menu.add_command(label=tr("tray_settings", lang=curr_lang), command=self._open_settings_action)
 
         style_sub = make_sub()
-        for code, label in [
-            ("style_tile", "🔲 Огромная (Сплошная плитка)"),
-            ("style_d", "🚀 Увеличенный силуэт (Скорость)"),
-            ("style_a", "⚡ Неоновое кольцо с молнией"),
-            ("style_b", "🔋 Индикатор батареи"),
-            ("style_c", "🛡️ Щит ASUS TUF"),
+        for code, label_key in [
+            ("style_tile", "tray_icon_tile"),
+            ("style_d", "tray_icon_speed"),
+            ("style_a", "tray_icon_ring"),
+            ("style_b", "tray_icon_battery"),
+            ("style_c", "tray_icon_shield"),
         ]:
             checked = self._is_icon_style_checked(code)
             prefix = "✓ " if checked else "   "
             style_sub.add_command(
-                label=f"{prefix}{label}",
+                label=f"{prefix}{tr(label_key, lang=curr_lang)}",
                 command=lambda c=code: self._set_icon_style_action(c),
             )
-        menu.add_cascade(label="🎨 Стиль и размер иконки", menu=style_sub)
+        menu.add_cascade(label=tr("tray_icon_style", lang=curr_lang), menu=style_sub)
 
         size_sub = make_sub()
-        for mode_key, mode_label in [
-            ("standard", "Стандартный"),
-            ("large", "Крупный"),
-            ("huge", "Большой"),
+        for mode_key, size_key in [
+            ("standard", "tray_text_standard"),
+            ("large", "tray_text_large"),
+            ("huge", "tray_text_huge"),
         ]:
             checked = (size_mode == mode_key)
             prefix = "✓ " if checked else "   "
             size_sub.add_command(
-                label=f"{prefix}{mode_label}",
+                label=f"{prefix}{tr(size_key, lang=curr_lang)}",
                 command=lambda m=mode_key: self._set_tray_menu_size_action(m),
             )
-        menu.add_cascade(label="🔍 Размер текста меню", menu=size_sub)
+        menu.add_cascade(label=tr("tray_text_size", lang=curr_lang), menu=size_sub)
 
         theme_sub = make_sub()
         current_theme = getattr(config, "ui_theme", "oled_contrast")
-        for th_key, th_label in [
-            ("oled_contrast", "🖤 High-Contrast OLED (Чёрная)"),
-            ("cyber_dark", "🌌 TUF Cyber Dark (Тёмная)"),
-            ("clean_minimalist", "🌑 Clean Minimalist (Графит)"),
-            ("light", "☀️ Светлая"),
+        for th_key, th_label_key in [
+            ("oled_contrast", "tray_theme_oled"),
+            ("cyber_dark", "tray_theme_cyber"),
+            ("clean_minimalist", "tray_theme_minimal"),
         ]:
             checked = (current_theme == th_key)
             prefix = "✓ " if checked else "   "
             theme_sub.add_command(
-                label=f"{prefix}{th_label}",
+                label=f"{prefix}{tr(th_label_key, lang=curr_lang)}",
                 command=lambda k=th_key: self._set_ui_theme_action(k),
             )
-        menu.add_cascade(label="🎨 Тема оформления", menu=theme_sub)
+        menu.add_cascade(label=tr("tray_theme", lang=curr_lang), menu=theme_sub)
 
         menu.add_separator()
 
-        admin_status = " (Админ)" if is_admin() else " (Обычные права)"
+        status_rights = tr("tray_rights_admin", lang=curr_lang) if is_admin() else tr("tray_rights_user", lang=curr_lang)
+        status_hdr = tr("tray_status_label", lang=curr_lang, ver=APP_VERSION, rights=status_rights)
         menu.add_command(
-            label=f"{APP_TITLE} v{APP_VERSION}{admin_status}",
+            label=status_hdr,
             state=tk.DISABLED,
         )
 
         menu.add_separator()
 
         plan_sub = make_sub()
-        for guid, name, emoji in [
-            (GUID_HIGH_PERFORMANCE, PLAN_NAMES.get(GUID_HIGH_PERFORMANCE, "Высокая"), "⚡"),
-            (GUID_BALANCED, PLAN_NAMES.get(GUID_BALANCED, "Баланс"), "⚖️"),
-            (GUID_POWER_SAVER, PLAN_NAMES.get(GUID_POWER_SAVER, "Эко"), "🍃"),
+        for guid, emoji in [
+            (GUID_HIGH_PERFORMANCE, "⚡"),
+            (GUID_BALANCED, "⚖️"),
+            (GUID_POWER_SAVER, "🍃"),
         ]:
             checked = self._is_plan_checked(guid)
             prefix = "✓ " if checked else "   "
+            p_name = get_plan_name(guid, lang=curr_lang)
             plan_sub.add_command(
-                label=f"{prefix}{emoji} {name}",
+                label=f"{prefix}{emoji} {p_name}",
                 command=lambda g=guid: self._set_plan_action(g),
             )
         plan_sub.add_separator()
-        plan_sub.add_command(label="⚡ Возобновить авторежим", command=self._resume_auto_action)
-        plan_label = "Планы питания (Авто)" if config.auto_switching_enabled else "Планы питания (Ручной)"
-        menu.add_cascade(label=f"⚡ {plan_label}", menu=plan_sub)
+        plan_sub.add_command(label=tr("btn_resume_auto_footer", lang=curr_lang), command=self._resume_auto_action)
+        plan_mode_str = tr("tray_power_plans_auto" if config.auto_switching_enabled else "tray_power_plans_manual", lang=curr_lang)
+        plan_label = tr("tray_power_plans", lang=curr_lang, mode=plan_mode_str)
+        menu.add_cascade(label=plan_label, menu=plan_sub)
 
         bat_sub = make_sub()
-        for lim, desc in [
-            (60, "60% (Максимальная защита)"),
-            (80, "80% (Рекомендуемый баланс)"),
-            (100, "100% (Полная емкость)"),
-        ]:
+        bat_items = [
+            (60, "60% (Max protection)" if curr_lang == "en" else "60% (Максимальная защита)"),
+            (80, "80% (Balanced)" if curr_lang == "en" else "80% (Рекомендуемый баланс)"),
+            (100, "100% (Full capacity)" if curr_lang == "en" else "100% (Полная емкость)"),
+        ]
+        for lim, desc in bat_items:
             checked = self._is_limit_checked(lim)
             prefix = "✓ " if checked else "   "
             bat_sub.add_command(
                 label=f"{prefix}{desc}",
                 command=lambda l=lim: self._set_limit_action(l),
             )
-        menu.add_cascade(label="🔋 Лимит заряда батареи", menu=bat_sub)
+        menu.add_cascade(label=tr("tray_battery_limit", lang=curr_lang), menu=bat_sub)
 
         as_on = bool(config.auto_switching_enabled)
         menu.add_command(
-            label=f"{'✓ ' if as_on else '   '}Авто-переключение планов",
+            label=f"{'✓ ' if as_on else '   '}{tr('tray_auto_switch', lang=curr_lang)}",
             command=self._toggle_auto_switching,
         )
 
         es_on = self._is_energy_saver_checked()
         menu.add_command(
-            label=f"{'✓ ' if es_on else '   '}🍃 Энергосбережение Windows",
+            label=f"{'✓ ' if es_on else '   '}{tr('tray_energy_saver', lang=curr_lang)}",
             command=self._toggle_energy_saver,
         )
 
         notif_on = bool(config.notify_on_plan_change)
         menu.add_command(
-            label=f"{'✓ ' if notif_on else '   '}🔔 Всплывающие уведомления",
+            label=f"{'✓ ' if notif_on else '   '}{tr('tray_notifications', lang=curr_lang)}",
             command=self._toggle_notifications,
         )
 
         auto_sub = make_sub()
-        auto_mode = AutostartManager.get_mode()
+        # Не блокируем GUI-поток синхронным schtasks при открытии ПКМ-меню
+        if AutostartManager._ts_cache is None:
+            import threading
+            threading.Thread(target=AutostartManager.is_task_scheduler_enabled, daemon=True).start()
+            auto_mode = "user" if AutostartManager.is_enabled() else "none"
+        elif AutostartManager._ts_cache:
+            auto_mode = "admin"
+        elif AutostartManager.is_enabled():
+            auto_mode = "user"
+        else:
+            auto_mode = "none"
         auto_sub.add_command(
-            label=f"{'✓ ' if auto_mode == 'admin' else '   '}🛡️ От имени Администратора (без UAC)",
+            label=f"{'✓ ' if auto_mode == 'admin' else '   '}🛡️ " + ("Autostart: Administrator (no UAC)" if curr_lang == "en" else "От имени Администратора (без UAC)"),
             command=self._toggle_autostart_admin,
         )
         auto_sub.add_command(
-            label=f"{'✓ ' if auto_mode == 'user' else '   '}👤 Обычный запуск (без прав Администратора)",
+            label=f"{'✓ ' if auto_mode == 'user' else '   '}👤 " + ("Autostart: Standard (User)" if curr_lang == "en" else "Обычный запуск (без прав Администратора)"),
             command=self._toggle_autostart_user,
         )
-        menu.add_cascade(label="🚀 Автозагрузка", menu=auto_sub)
+        menu.add_cascade(label=tr("tray_autostart", lang=curr_lang), menu=auto_sub)
 
         menu.add_separator()
-        menu.add_command(label="🔍 Проверить обновления...", command=self._check_updates_manual_action)
+        menu.add_command(label=tr("tray_check_updates", lang=curr_lang), command=self._check_updates_manual_action)
 
         if not is_admin():
             menu.add_command(
-                label="🛡️ Перезапустить с правами Администратора",
+                label=tr("tray_restart_admin", lang=curr_lang),
                 command=self._restart_as_admin,
             )
         else:
             menu.add_command(
-                label="🔄 Перезапустить программу",
+                label=tr("tray_restart", lang=curr_lang),
                 command=self._restart_as_admin,
             )
 
         menu.add_separator()
-        menu.add_command(label="Выход", command=self._quit_action)
+        menu.add_command(label=tr("tray_exit", lang=curr_lang), command=self._quit_action)
 
         import ctypes
         user32 = ctypes.windll.user32
@@ -1207,6 +1340,7 @@ class PowerMasterTrayApp:
     def run(self) -> None:
         """Starts the PowerWatcher and enters the pystray main loop."""
         logger.info(f"Starting {APP_TITLE} System Tray App...")
+        enable_win32_dark_mode_menu()
 
         # Ensure latest active plan and power status are verified before building initial UI
         try:
@@ -1226,14 +1360,17 @@ class PowerMasterTrayApp:
             style=config.icon_style,
             has_update=self._has_available_update,
         )
-        active_name = PLAN_NAMES.get((self._current_plan_guid or "").lower(), "План")
-        mode_tag = " (Ручной)" if self._watcher.has_manual_override else ""
-        upd_tag = "\n⚡ Доступно обновление!" if self._has_available_update else ""
+        curr_lang = get_lang(config)
+        active_name = get_plan_name(self._current_plan_guid, lang=curr_lang)
+        mode_tag = tr("tray_tooltip_manual", lang=curr_lang) if self._watcher.has_manual_override else ""
+        upd_tag = f"\n{tr('tray_update_available', lang=curr_lang, tag='')}" if self._has_available_update else ""
+        plan_word = tr("tray_tooltip_plan", lang=curr_lang)
+        power_status_word = tr("tray_tooltip_ac", lang=curr_lang) if self._is_ac else tr("tray_tooltip_dc", lang=curr_lang)
 
         self._icon = pystray.Icon(
             name=APP_NAME,
             icon=init_img,
-            title=f"{APP_TITLE}\nПлан: {active_name}{mode_tag}\nСеть: {'AC (220V)' if self._is_ac else 'Батарея'}{upd_tag}",
+            title=f"{APP_TITLE}\n{plan_word}: {active_name}{mode_tag}\n{power_status_word}{upd_tag}",
             menu=self.build_menu(),
         )
 

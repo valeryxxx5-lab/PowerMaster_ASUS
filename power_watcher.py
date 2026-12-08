@@ -32,6 +32,7 @@ from config import (
 from power_plan import PowerPlanManager
 from asus_thermal import AsusThermalController
 from windows_energy_saver import WindowsEnergySaver
+from i18n import get_plan_name, tr
 
 logger = logging.getLogger("PowerMaster.Watcher")
 
@@ -276,12 +277,33 @@ class PowerBroadcastListener:
         WM_POWERBROADCAST = 0x0218
         PBT_APMPOWERSTATUSCHANGE = 0x000A
         PBT_POWERSETTINGCHANGE = 0x8013
+        PBT_APMSUSPEND = 0x0004
         PBT_APMRESUMESUSPEND = 0x0007
         PBT_APMRESUMEAUTOMATIC = 0x0012
+        WM_QUERYENDSESSION = 0x0011
+        WM_ENDSESSION = 0x0016
+
+        try:
+            # Set shutdown priority 0x01FF (after normal apps 0x280), SHUTDOWN_NORETRY
+            ctypes.windll.kernel32.SetProcessShutdownParameters(0x01FF, 0x00000001)
+        except Exception:
+            pass
 
         def wndproc(hwnd, msg, wparam, lparam):
-            if msg == WM_POWERBROADCAST:
-                if wparam == PBT_POWERSETTINGCHANGE and lparam:
+            if msg == WM_QUERYENDSESSION:
+                logger.info("WM_QUERYENDSESSION received: enforcing fast battery limit and allowing shutdown.")
+                self.callback("shutdown", "query_end_session")
+                return 1
+            elif msg == WM_ENDSESSION:
+                if wparam:
+                    logger.info("WM_ENDSESSION received: confirming fast battery limit.")
+                    self.callback("shutdown", "end_session")
+                return 0
+            elif msg == WM_POWERBROADCAST:
+                if wparam == PBT_APMSUSPEND:
+                    logger.info("PBT_APMSUSPEND received: enforcing fast battery limit before sleep.")
+                    self.callback("suspend", None)
+                elif wparam == PBT_POWERSETTINGCHANGE and lparam:
                     try:
                         pbs = POWERBROADCAST_SETTING.from_address(lparam)
                         setting_bytes = bytes(pbs.PowerSetting)
@@ -393,6 +415,10 @@ class PowerWatcher:
         self._last_override_guid: Optional[str] = None
         self._last_reason: str = "Инициализация"
         self._is_display_off: bool = False
+        self.is_deep_idle: bool = False
+        self._display_off_time: Optional[float] = None
+        self._pre_deep_idle_plan: Optional[str] = None
+        self._pre_deep_idle_aura_brightness: Optional[int] = None
         self._broadcast_listener: Optional[PowerBroadcastListener] = None
         self._fast_detector = FastForegroundDetector()
         self._last_full_scan_time: float = 0.0
@@ -521,7 +547,7 @@ class PowerWatcher:
             if config.perfboostmode_disabled_in_saver:
                 target_boost = self.get_target_boost_mode_for_plan(plan_guid)
                 PowerPlanManager.set_perf_boost_mode(target_boost, plan_guid)
-            friendly = PLAN_NAMES.get(plan_guid.lower(), plan_guid)
+            friendly = get_plan_name(plan_guid, cfg_obj=config)
             self._last_reason = f"Ручной выбор: {friendly}"
             logger.info(f"Manual power plan override set to: {friendly} ({plan_guid})")
             return saved_ok
@@ -632,9 +658,10 @@ class PowerWatcher:
                 try:
                     p = psutil.Process(self._tracked_game_pid)
                     if p.is_running():
+                        p_name = p.name()
                         exe = p.exe()
-                        if self._is_game_path(exe):
-                            return (self._tracked_game_pid, self._tracked_game_name or p.name())
+                        if self._is_game_path(exe) or (p_name and p_name.lower() in self._game_names_cache):
+                            return (self._tracked_game_pid, self._tracked_game_name or p_name)
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
                 # Game closed
@@ -683,10 +710,6 @@ class PowerWatcher:
         """Captures complete current system state."""
         is_ac, batt_pct = self.get_power_status()
         idle_sec = self.get_user_idle_seconds()
-        
-        # Fallback: if user is not idle (active recently or before idle timeout), display must be ON
-        if self._is_display_off and idle_sec < min(60.0, float(config.idle_timeout_seconds)):
-            self._is_display_off = False
 
         is_idle = idle_sec >= config.idle_timeout_seconds
         in_boost = self.in_startup_boost
@@ -745,7 +768,7 @@ class PowerWatcher:
         # Priority 3: User Manual Override (holds manually selected plan on AC when not gaming)
         override = self.manual_override_guid
         if override:
-            name = PLAN_NAMES.get(override.lower(), override)
+            name = get_plan_name(override, cfg_obj=config)
             return (
                 override,
                 f"Ручной выбор: {name}",
@@ -782,161 +805,313 @@ class PowerWatcher:
             "Стандартный режим от сети",
         )
 
-    def check_and_apply(self) -> None:
-        """Single check and apply step of the monitoring loop."""
+    @staticmethod
+    def _query_keyboard_backlight_brightness() -> int:
+        """Queries current keyboard backlight brightness (0..3) via DSTS(0x00050021), defaulting to 1."""
+        try:
+            from win32_native import query_atkacpi_dsts
+            val, _ = query_atkacpi_dsts(0x00050021)
+            if val is not None and (val & 0x00010000) != 0:
+                return max(0, min(3, int(val & 0x03)))
+        except Exception:
+            pass
+        return 1
+
+    def _enter_deep_idle(self) -> None:
+        """
+        Transitions system into Deep Idle state (13-15W Target).
+        Releases self._lock before I/O and before on_plan_changed callback.
+        """
         with self._lock:
-            config._maybe_reload()
-            if not config.auto_switching_enabled:
+            if self.is_deep_idle:
                 return
+            self.is_deep_idle = True
+            aura_off = bool(config.deep_idle_aura_off)
+            aspm_en = bool(config.deep_idle_aspm_enabled)
+            timeout_s = config.deep_idle_timeout_seconds
 
-            snapshot = self.take_snapshot()
+        curr_guid, _ = PowerPlanManager.get_active_plan()
+        prev_plan = curr_guid or GUID_BALANCED
+        prev_aura = self._query_keyboard_backlight_brightness() if aura_off else None
+
+        with self._lock:
+            self._pre_deep_idle_plan = prev_plan
+            self._pre_deep_idle_aura_brightness = prev_aura
+
+        logger.info(f"Entering Deep Idle Mode (Display off >= {timeout_s}s). Previous plan: {prev_plan}")
+
+        PowerPlanManager.set_active_plan(GUID_POWER_SAVER)
+        with self._lock:
+            self._last_applied_guid = GUID_POWER_SAVER
+
+        if aspm_en:
+            PowerPlanManager.apply_deep_idle_power_tweaks(GUID_POWER_SAVER)
+
+        if aura_off:
+            try:
+                from asus_battery import AsusBatteryController
+                AsusBatteryController.set_keyboard_backlight_direct(0)
+            except Exception as ex:
+                logger.debug(f"Failed to turn off aura in deep idle: {ex}")
+
+        if self.on_plan_changed:
+            try:
+                self.on_plan_changed(GUID_POWER_SAVER, "Экономия энергии", "Глубокий простой (Deep Idle)")
+            except Exception as e:
+                logger.error(f"Error in on_plan_changed: {e}")
+
+    def _exit_deep_idle(self) -> None:
+        """
+        Exits Deep Idle state and restores previous plan, ASPM/EPP, and original Aura brightness.
+        Releases self._lock before I/O and before on_plan_changed callback.
+        """
+        with self._lock:
+            if not self.is_deep_idle:
+                return
+            restored_plan = self._pre_deep_idle_plan or (self.manual_override_guid or GUID_BALANCED)
+            restored_aura = self._pre_deep_idle_aura_brightness
+            self._pre_deep_idle_plan = None
+            self._pre_deep_idle_aura_brightness = None
+            self.is_deep_idle = False
+            self._display_off_time = None
+            aura_off = bool(config.deep_idle_aura_off)
+
+        logger.info("Exiting Deep Idle Mode (User activity / Display ON detected). Restoring previous state...")
+
+        if aura_off:
+            try:
+                from asus_battery import AsusBatteryController
+                target_b = 1 if restored_aura is None else int(restored_aura)
+                AsusBatteryController.set_keyboard_backlight_direct(target_b)
+            except Exception as ex:
+                logger.debug(f"Failed to restore aura after deep idle: {ex}")
+
+        PowerPlanManager.restore_normal_power_tweaks(restored_plan)
+        PowerPlanManager.set_active_plan(restored_plan)
+        with self._lock:
+            self._last_applied_guid = restored_plan
+
+        friendly = PowerPlanManager.get_friendly_name(restored_plan)
+        if self.on_plan_changed:
+            try:
+                self.on_plan_changed(restored_plan, friendly, "Выход из глубокого простоя")
+            except Exception as e:
+                logger.error(f"Error in on_plan_changed: {e}")
+
+    def check_and_apply(self) -> None:
+        """Single check and apply step of the monitoring loop (I/O and callbacks run outside self._lock)."""
+        config._maybe_reload()
+        auto_enabled = bool(config.auto_switching_enabled)
+        snapshot = self.take_snapshot()
+        pending_callbacks = []
+
+        if auto_enabled:
             desired_guid, reason = self.evaluate_desired_plan(snapshot)
-
-            # Apply plan if different from current
             curr_guid = snapshot.current_plan_guid
-            curr_override = self.manual_override_guid
+            with self._lock:
+                curr_override = self.manual_override_guid
+                last_applied = self._last_applied_guid
+                last_override = self._last_override_guid
+
             if curr_guid and curr_guid.lower() != desired_guid.lower():
                 logger.info(f"Trigger activated: {reason} -> switching to {desired_guid}")
-                ok, msg = PowerPlanManager.set_active_plan(desired_guid)
+                ok, _ = PowerPlanManager.set_active_plan(desired_guid)
                 if ok:
-                    self._last_applied_guid = desired_guid
-                    self._last_override_guid = curr_override
-                    self._last_reason = reason
-                    friendly = PLAN_NAMES.get(desired_guid.lower(), "Новый план")
-                    if self.on_plan_changed:
-                        try:
-                            self.on_plan_changed(desired_guid, friendly, reason)
-                        except Exception as e:
-                            logger.error(f"Error in on_plan_changed callback: {e}")
+                    with self._lock:
+                        self._last_applied_guid = desired_guid
+                        self._last_override_guid = curr_override
+                        self._last_reason = reason
+                    friendly = get_plan_name(desired_guid, cfg_obj=config)
+                    pending_callbacks.append((desired_guid, friendly, reason))
             else:
-                self._last_reason = reason
-                plan_changed = bool(curr_guid and curr_guid.lower() != (self._last_applied_guid or "").lower())
-                override_changed = (curr_override != self._last_override_guid)
-                if plan_changed or override_changed:
-                    self._last_applied_guid = curr_guid
-                    self._last_override_guid = curr_override
-                    friendly = PLAN_NAMES.get((curr_guid or "").lower(), "План")
-                    if self.on_plan_changed and curr_guid:
-                        try:
-                            self.on_plan_changed(curr_guid, friendly, reason)
-                        except Exception as e:
-                            logger.error(f"Error in on_plan_changed callback: {e}")
+                with self._lock:
+                    self._last_reason = reason
+                    plan_changed = bool(curr_guid and curr_guid.lower() != (last_applied or "").lower())
+                    override_changed = (curr_override != last_override)
+                    if plan_changed or override_changed:
+                        self._last_applied_guid = curr_guid
+                        self._last_override_guid = curr_override
+                if (plan_changed or override_changed) and curr_guid:
+                    friendly = get_plan_name(curr_guid, cfg_obj=config)
+                    pending_callbacks.append((curr_guid, friendly, reason))
 
             # --- EC Thermal Policy Sync (ASUS 0x00120075) with 5s debounce ---
             now_thermal = time.monotonic()
-            ec_plan = self._last_applied_guid or curr_guid or ""
-            plan_changed_thermal = (ec_plan.lower() != (self._last_thermal_plan or "").lower())
+            with self._lock:
+                ec_plan = self._last_applied_guid or curr_guid or ""
+                last_thermal_plan = self._last_thermal_plan or ""
+                last_target_thermal = getattr(self, "_last_target_thermal", None)
+                last_thermal_change = self._last_thermal_change
 
+            plan_changed_thermal = (ec_plan.lower() != last_thermal_plan.lower())
             if ec_plan.lower() == GUID_HIGH_PERFORMANCE.lower():
                 target_thermal = 1  # Turbo
-                target_boost = PowerPlanManager.BOOST_AGGRESSIVE  # 2: Агрессивный буст для High Performance / Игр
+                target_boost = PowerPlanManager.BOOST_AGGRESSIVE
             elif ec_plan.lower() == GUID_BALANCED.lower():
                 target_thermal = 0  # Balanced
-                target_boost = getattr(config, "balanced_perf_boost_mode", PowerPlanManager.BOOST_EFFICIENT)  # 3: Эффективный буст
+                target_boost = getattr(config, "balanced_perf_boost_mode", PowerPlanManager.BOOST_EFFICIENT)
             else:
                 target_thermal = 2  # Silent (Power Saver / Super Eco)
-                target_boost = PowerPlanManager.BOOST_DISABLED    # 0: Отключен для Эко
+                target_boost = PowerPlanManager.BOOST_DISABLED
 
-            target_changed = (target_thermal != getattr(self, "_last_target_thermal", None)) or plan_changed_thermal
-            if target_changed:
+            target_changed = (target_thermal != last_target_thermal) or plan_changed_thermal
+            if target_changed and (now_thermal - last_thermal_change >= 5.0 or last_thermal_change == 0.0):
                 ok_ec, _ = AsusThermalController.set_thermal_policy(target_thermal)
                 if ok_ec:
-                    self._last_thermal_change = now_thermal
-                    self._last_thermal_plan = ec_plan
-                    self._last_target_thermal = target_thermal
+                    with self._lock:
+                        self._last_thermal_change = now_thermal
+                        self._last_thermal_plan = ec_plan
+                        self._last_target_thermal = target_thermal
                 if config.perfboostmode_disabled_in_saver and ec_plan:
                     PowerPlanManager.set_perf_boost_mode(target_boost, ec_plan)
 
-            # --- Smart Battery Charge Limit Guard (0% CPU Event + Passive Drift Check) ---
-            now_guard = time.monotonic()
-            target_limit = int(config.battery_charge_limit)
+        # Dispatch plan-change callbacks outside lock
+        if self.on_plan_changed:
+            for cb_args in pending_callbacks:
+                try:
+                    self.on_plan_changed(*cb_args)
+                except Exception as e:
+                    logger.error(f"Error in on_plan_changed callback: {e}")
 
-            # 1. Отложенное подтверждение через 3 с после подключения БП / выхода из сна (перекрывает AsusOptimization)
-            # Примечание: выполняется безусловно, исключая сброс при временной задержке определения AC в CmBatt.sys после S4
-            if getattr(self, "_reassert_battery_limit_at", None) and now_guard >= self._reassert_battery_limit_at:
+        # --- Deep Idle Transition Evaluation (independent of auto_switching_enabled) ---
+        with self._lock:
+            off_time = getattr(self, "_display_off_time", None)
+            in_deep_idle = self.is_deep_idle
+        if config.enable_deep_idle and snapshot.is_display_off and not snapshot.active_game_process:
+            if off_time is not None:
+                elapsed_off = time.monotonic() - off_time
+                if elapsed_off >= config.deep_idle_timeout_seconds and not in_deep_idle:
+                    self._enter_deep_idle()
+        elif not snapshot.is_display_off and in_deep_idle:
+            self._exit_deep_idle()
+
+        # --- Smart Battery Charge Limit Guard (independent of auto_switching_enabled) ---
+        now_guard = time.monotonic()
+        target_limit = int(config.battery_charge_limit)
+
+        with self._lock:
+            reassert_at = getattr(self, "_reassert_battery_limit_at", None)
+            if reassert_at and now_guard >= reassert_at:
                 self._reassert_battery_limit_at = None
-                from asus_battery import AsusBatteryController
-                AsusBatteryController.set_charge_limit_direct(target_limit)
-                logger.info(f"Delayed AC guard: re-verified battery charge limit ({target_limit}%)")
+                do_reassert = True
+            else:
+                do_reassert = False
 
-            # 2. Пассивный Drift Guard: срабатывает только если батарея реально заряжается выше лимита
-            if snapshot.is_on_ac and target_limit < 100 and snapshot.battery_percent > target_limit:
-                _, _, is_charging_hw = self.get_power_status_full()
-                pct_growing = (
-                    getattr(self, "_last_ac_battery_pct", None) is not None
-                    and snapshot.battery_percent > self._last_ac_battery_pct
+        if do_reassert:
+            from asus_battery import AsusBatteryController
+            AsusBatteryController.set_charge_limit_direct(target_limit, fast_ioctl_only=True, persist_config=False)
+            logger.info(f"Delayed AC guard: re-verified battery charge limit ({target_limit}%)")
+
+        if snapshot.is_on_ac and target_limit < 100 and snapshot.battery_percent > target_limit:
+            _, _, is_charging_hw = self.get_power_status_full()
+            with self._lock:
+                last_pct = getattr(self, "_last_ac_battery_pct", None)
+                pct_growing = (last_pct is not None and snapshot.battery_percent > last_pct)
+                last_guard_t = getattr(self, "_last_battery_guard_time", 0.0)
+                should_enforce = (is_charging_hw or pct_growing) and (now_guard - last_guard_t >= 60.0)
+                if should_enforce:
+                    self._last_battery_guard_time = now_guard
+            if should_enforce:
+                from asus_battery import AsusBatteryController
+                AsusBatteryController.set_charge_limit_direct(target_limit, fast_ioctl_only=True, persist_config=False)
+                logger.warning(
+                    f"Drift Guard triggered: battery at {snapshot.battery_percent}% > {target_limit}% "
+                    f"(hw_charging={is_charging_hw}, growing={pct_growing}) -> limit re-enforced."
                 )
-                if is_charging_hw or pct_growing:
-                    if now_guard - getattr(self, "_last_battery_guard_time", 0.0) >= 60.0:
-                        self._last_battery_guard_time = now_guard
-                        from asus_battery import AsusBatteryController
-                        AsusBatteryController.set_charge_limit_direct(target_limit)
-                        logger.warning(
-                            f"Drift Guard triggered: battery at {snapshot.battery_percent}% > {target_limit}% "
-                            f"(hw_charging={is_charging_hw}, growing={pct_growing}) -> limit re-enforced."
-                        )
+
+        with self._lock:
             self._last_ac_battery_pct = snapshot.battery_percent if snapshot.is_on_ac else None
 
     def _on_broadcast_event(self, event_type: str, data: Any) -> None:
         """Instant event handler from PowerBroadcastListener."""
-        with self._lock:
-            if event_type == "display":
-                is_off = (data == 0)
-                idle_sec = self.get_user_idle_seconds()
-                if is_off and idle_sec < min(30.0, float(config.idle_timeout_seconds)):
-                    is_off = False
+        if event_type == "shutdown":
+            logger.info(f"Shutdown notification received ({data}). Enforcing fast battery limit...")
+            try:
+                from asus_battery import AsusBatteryController
+                AsusBatteryController.set_charge_limit_direct(config.battery_charge_limit, fast_ioctl_only=True, persist_config=False)
+            except Exception as ex:
+                logger.debug(f"Shutdown fast battery limit error: {ex}")
+            return
+
+        if event_type == "suspend":
+            logger.info("Suspend notification received. Enforcing fast battery limit...")
+            try:
+                from asus_battery import AsusBatteryController
+                AsusBatteryController.set_charge_limit_direct(config.battery_charge_limit, fast_ioctl_only=True, persist_config=False)
+            except Exception as ex:
+                logger.debug(f"Suspend fast battery limit error: {ex}")
+            return
+
+        if event_type == "display":
+            is_off = (data == 0)
+            need_exit_deep_idle = False
+            with self._lock:
                 self._is_display_off = is_off
-                logger.info(f"Instant display state notification: {'OFF' if is_off else 'ON'}")
-                self.check_and_apply()
-            elif event_type == "power":
-                logger.info("Instant power status change notification received.")
-                try:
-                    is_ac, _ = self.get_power_status()
-                    if is_ac:
-                        from asus_battery import AsusBatteryController
-                        AsusBatteryController.set_charge_limit_direct(config.battery_charge_limit)
+                if is_off:
+                    if self._display_off_time is None:
+                        self._display_off_time = time.monotonic()
+                else:
+                    self._display_off_time = None
+                    need_exit_deep_idle = self.is_deep_idle
+            if need_exit_deep_idle:
+                self._exit_deep_idle()
+            logger.info(f"Instant display state notification: {'OFF' if is_off else 'ON'}")
+            self.check_and_apply()
+        elif event_type == "power":
+            logger.info("Instant power status change notification received.")
+            try:
+                is_ac, _ = self.get_power_status()
+                if is_ac:
+                    from asus_battery import AsusBatteryController
+                    AsusBatteryController.set_charge_limit_direct(config.battery_charge_limit, fast_ioctl_only=True, persist_config=False)
+                    with self._lock:
                         self._reassert_battery_limit_at = time.monotonic() + 3.0
-                except Exception as ex:
-                    logger.debug(f"Power change battery limit assertion failed: {ex}")
-                self.check_and_apply()
-            elif event_type in ("scheme", "power_setting"):
-                logger.info(f"Instant power scheme/setting notification received ({event_type}).")
-                config._maybe_reload(force=True)
-                curr_guid, curr_name = PowerPlanManager.get_active_plan()
+            except Exception as ex:
+                logger.debug(f"Power change battery limit assertion failed: {ex}")
+            self.check_and_apply()
+        elif event_type in ("scheme", "power_setting"):
+            logger.info(f"Instant power scheme/setting notification received ({event_type}).")
+            config._maybe_reload(force=True)
+            curr_guid, curr_name = PowerPlanManager.get_active_plan()
+            cb_reason = None
+            with self._lock:
                 curr_override = self.manual_override_guid
                 plan_changed = bool(curr_guid and curr_guid.lower() != (self._last_applied_guid or "").lower())
                 override_changed = (curr_override != self._last_override_guid)
                 if plan_changed:
                     logger.info(f"External power scheme change detected in Windows: {curr_guid} ({curr_name})")
                     self._manual_override_guid = curr_guid
-                    config.set("manual_override_guid", curr_guid)
                     self._last_applied_guid = curr_guid
                     self._last_override_guid = curr_guid
-                    if self.on_plan_changed and curr_guid:
-                        try:
-                            self.on_plan_changed(curr_guid, curr_name, "Смена схемы питания")
-                        except Exception as e:
-                            logger.error(f"Error in on_plan_changed callback: {e}")
+                    cb_reason = "Смена схемы питания"
                 elif override_changed:
                     self._last_override_guid = curr_override
-                    if self.on_plan_changed and curr_guid:
-                        try:
-                            self.on_plan_changed(curr_guid, curr_name, "Смена схемы питания")
-                        except Exception as e:
-                            logger.error(f"Error in on_plan_changed callback: {e}")
-                self.check_and_apply()
-            elif event_type == "resume":
-                logger.info(f"Instant system resume notification received (0x{data:04X} / Resume Event).")
-                self._is_display_off = False
-                # M-2: Hardware battery limit re-application on resume
+                    cb_reason = "Смена схемы питания"
+            if plan_changed:
+                config.set("manual_override_guid", curr_guid)
+            if cb_reason and self.on_plan_changed and curr_guid:
                 try:
-                    from asus_battery import AsusBatteryController
-                    AsusBatteryController.set_charge_limit_direct(config.battery_charge_limit)
+                    self.on_plan_changed(curr_guid, curr_name, cb_reason)
+                except Exception as e:
+                    logger.error(f"Error in on_plan_changed callback: {e}")
+            self.check_and_apply()
+        elif event_type == "resume":
+            logger.info(f"Instant system resume notification received (0x{data:04X} / Resume Event).")
+            with self._lock:
+                self._is_display_off = False
+                self._display_off_time = None
+                need_exit_deep_idle = self.is_deep_idle
+            if need_exit_deep_idle:
+                self._exit_deep_idle()
+            try:
+                from asus_battery import AsusBatteryController
+                AsusBatteryController.set_charge_limit_direct(config.battery_charge_limit, fast_ioctl_only=True, persist_config=False)
+                with self._lock:
                     self._reassert_battery_limit_at = time.monotonic() + 3.0
-                    logger.info(f"Resume: ASUS battery charge limit reapplied ({config.battery_charge_limit}%)")
-                except Exception as ex:
-                    logger.debug(f"Failed to reapply battery limit on resume: {ex}")
-                self.check_and_apply()
+                logger.info(f"Resume: ASUS battery charge limit reapplied ({config.battery_charge_limit}%)")
+            except Exception as ex:
+                logger.debug(f"Failed to reapply battery limit on resume: {ex}")
+            self.check_and_apply()
 
     def _monitor_loop(self) -> None:
         logger.info("PowerWatcher background monitor thread started.")

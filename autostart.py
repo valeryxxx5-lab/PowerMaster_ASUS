@@ -9,7 +9,6 @@ import logging
 import os
 import subprocess
 import sys
-import tempfile
 try:
     import winreg
 except ImportError:
@@ -17,21 +16,17 @@ except ImportError:
 from pathlib import Path
 from typing import Optional, Tuple
 
+from win32_native import get_system32_exe, is_admin, is_trusted_system_owner, shell_execute_wait
+
 logger = logging.getLogger("PowerMaster.Autostart")
 
 REG_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 REG_APP_VALUE = "PowerMaster_ASUS"
 
 CREATE_NO_WINDOW = 0x08000000
-
-
-def is_admin() -> bool:
-    """Returns True if the current process is elevated with administrator privileges."""
-    import ctypes
-    try:
-        return ctypes.windll.shell32.IsUserAnAdmin() != 0
-    except Exception:
-        return False
+TASK_CREATE_OR_UPDATE = 6
+TASK_LOGON_INTERACTIVE_TOKEN = 3
+TASK_LOGON_SERVICE_ACCOUNT = 5
 
 
 def run_command_silent(cmd_list: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess:
@@ -60,6 +55,7 @@ class AutostartManager:
     """Manages Windows startup via Registry (HKCU Run) and Task Scheduler (Elevated)."""
 
     TASK_NAME = "PowerMaster_ASUS_Autostart"
+    BOOT_TASK_NAME = "PowerMaster_BootLimit"
     _ts_cache: Optional[bool] = None
     _ts_cache_time: float = 0.0
     _ts_cache_ttl: float = 20.0
@@ -163,6 +159,82 @@ class AutostartManager:
         return "none"
 
     @classmethod
+    def _is_trusted_program_files_target(cls, target_path: str) -> bool:
+        """
+        Verifies that frozen executable path is inside 64-bit %ProgramFiles%
+        with trusted owner (SYSTEM/Admins/TrustedInstaller) and no reparse points.
+        """
+        if not getattr(sys, "frozen", False):
+            return True
+        try:
+            real_exe = os.path.realpath(target_path)
+            pf64 = os.path.realpath(os.environ.get("ProgramFiles", r"C:\Program Files"))
+            if not real_exe.lower().startswith(pf64.lower() + os.sep):
+                return False
+            return is_trusted_system_owner(real_exe) and is_trusted_system_owner(os.path.dirname(real_exe))
+        except Exception:
+            return False
+
+    @classmethod
+    def _register_task_com(cls, task_name: str, xml_content: str, logon_type: int) -> Tuple[bool, str]:
+        """Registers or updates a Task Scheduler task directly in memory via COM Schedule.Service (no %TEMP% XML)."""
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            try:
+                service = win32com.client.Dispatch("Schedule.Service")
+                service.Connect()
+                root_folder = service.GetFolder("\\")
+                root_folder.RegisterTask(task_name, xml_content, TASK_CREATE_OR_UPDATE, None, None, logon_type)
+                return True, f"Задача {task_name} зарегистрирована через COM Schedule.Service."
+            finally:
+                pythoncom.CoUninitialize()
+        except Exception as e:
+            return False, f"Ошибка COM Schedule.Service ({task_name}): {e}"
+
+    @classmethod
+    def _delete_task_com(cls, task_name: str) -> Tuple[bool, str]:
+        """Deletes a Task Scheduler task via COM Schedule.Service (or schtasks fallback)."""
+        try:
+            import pythoncom
+            import win32com.client
+            pythoncom.CoInitialize()
+            try:
+                service = win32com.client.Dispatch("Schedule.Service")
+                service.Connect()
+                root_folder = service.GetFolder("\\")
+                root_folder.DeleteTask(task_name, 0)
+                return True, f"Задача {task_name} удалена."
+            finally:
+                pythoncom.CoUninitialize()
+        except Exception as e:
+            schtasks = get_system32_exe("schtasks.exe")
+            res = run_command_silent([schtasks, "/delete", "/tn", task_name, "/f"], timeout=5.0)
+            if res.returncode == 0:
+                return True, f"Задача {task_name} удалена."
+            return False, f"Ошибка удаления задачи {task_name}: {res.stderr or e}"
+
+    @classmethod
+    def _run_elevated_set_autostart(cls, mode: str) -> Tuple[bool, str]:
+        """Requests UAC elevation via ShellExecuteExW --set-autostart <mode> and waits for completion."""
+        if getattr(sys, "frozen", False):
+            exe = sys.executable
+            params = f"--set-autostart {mode}"
+            work_dir = os.path.dirname(exe)
+        else:
+            exe = sys.executable
+            main_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")
+            params = f'"{main_py}" --set-autostart {mode}'
+            work_dir = os.path.dirname(main_py)
+
+        ok, code, msg = shell_execute_wait("runas", exe, params, working_dir=work_dir, show=0, timeout_ms=30000)
+        cls.invalidate_cache()
+        if ok:
+            return True, f"Режим автозапуска '{mode}' применён с правами Администратора."
+        return False, f"UAC запрос отклонён или завершился с ошибкой ({code}): {msg}"
+
+    @classmethod
     def set_mode(cls, mode: str) -> Tuple[bool, str]:
         """
         Atomically switches between autostart modes ensuring mutual exclusion:
@@ -175,18 +247,30 @@ class AutostartManager:
             ok, msg = cls.set_task_scheduler_enabled(True)
             if ok:
                 cls.set_enabled(False)
+                if is_admin():
+                    ok_boot, msg_boot = cls.set_boot_limit_task_enabled(True)
+                    if not ok_boot:
+                        logger.error(f"BootLimit task registration failed during admin autostart setup: {msg_boot}")
                 return True, "Автозапуск от имени Администратора (без UAC) успешно включен."
             return False, msg
         elif mode == "user":
-            if cls.is_task_scheduler_enabled():
-                cls.set_task_scheduler_enabled(False)
+            if cls.is_task_scheduler_enabled() or (not is_admin() and cls.is_boot_limit_task_enabled()):
+                ok_ts, msg_ts = cls.set_task_scheduler_enabled(False)
+                if not ok_ts:
+                    return False, msg_ts
+            if is_admin() and cls.is_boot_limit_task_enabled():
+                cls.set_boot_limit_task_enabled(False)
             ok, msg = cls.set_enabled(True)
             if ok:
                 return True, "Обычный автозапуск (без прав Администратора) включен."
             return False, msg
         elif mode == "none":
-            if cls.is_task_scheduler_enabled():
-                cls.set_task_scheduler_enabled(False)
+            if cls.is_task_scheduler_enabled() or (not is_admin() and cls.is_boot_limit_task_enabled()):
+                ok_ts, msg_ts = cls.set_task_scheduler_enabled(False)
+                if not ok_ts:
+                    return False, msg_ts
+            if is_admin() and cls.is_boot_limit_task_enabled():
+                cls.set_boot_limit_task_enabled(False)
             cls.set_enabled(False)
             return True, "Автозапуск отключен."
         return False, f"Неизвестный режим: {mode}"
@@ -239,7 +323,7 @@ class AutostartManager:
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
-      <Delay>PT5S</Delay>
+      <Delay>PT0S</Delay>
     </LogonTrigger>
   </Triggers>
   <Principals>
@@ -278,6 +362,138 @@ class AutostartManager:
         return xml_content
 
     @classmethod
+    def generate_boot_limit_task_xml(cls) -> str:
+        """
+        Generates Windows Task Scheduler XML manifest for Early Boot Battery Limit:
+        - BootTrigger: runs at system startup (Session 0, before user logon)
+        - Principal: NT AUTHORITY\\SYSTEM (S-1-5-18) with HighestAvailable runlevel
+        - ExecutionTimeLimit: 30 seconds
+        - Zero-GUI headless runner: PowerMaster_ASUS.exe --apply-boot-limit
+        """
+        from xml.sax.saxutils import escape
+
+        if getattr(sys, "frozen", False):
+            exe_path = Path(sys.executable).resolve()
+            if "_MEI" in str(exe_path).upper():
+                local_app = os.environ.get("LOCALAPPDATA", "")
+                if local_app:
+                    for cand in [
+                        Path(local_app) / "PowerMaster_ASUS" / "PowerMaster_ASUS.exe",
+                        Path(local_app) / "Programs" / "PowerMaster_ASUS" / "PowerMaster_ASUS.exe",
+                    ]:
+                        if cand.exists():
+                            exe_path = cand
+                            break
+            helper_exe = exe_path.parent / "PowerMaster_BootLimit.exe"
+            boot_cmd = helper_exe if helper_exe.exists() else exe_path
+            cmd_escaped = escape(str(boot_cmd))
+            args_escaped = "--apply-boot-limit"
+            work_dir_escaped = escape(str(boot_cmd.parent))
+        else:
+            base_dir = Path(__file__).resolve().parent
+            launcher_pyw = str(base_dir / "launcher.pyw")
+            python_exe = sys.executable
+            py_dir = os.path.dirname(python_exe)
+            pythonw_exe = os.path.join(py_dir, "pythonw.exe")
+            if not os.path.exists(pythonw_exe):
+                pythonw_exe = python_exe
+
+            cmd_escaped = escape(str(pythonw_exe))
+            args_escaped = escape(f'"{launcher_pyw}" --apply-boot-limit')
+            work_dir_escaped = escape(str(base_dir))
+
+        xml_content = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>PowerMaster ASUS - Early Boot Battery Limit Keeper (Runs at System Startup)</Description>
+    <Author>Valery &amp; DeepSeek Swarm &amp; Spark</Author>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=107 or EventID=507)]]&lt;/Select&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and (EventID=1)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT30S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{cmd_escaped}</Command>
+      <Arguments>{args_escaped}</Arguments>
+      <WorkingDirectory>{work_dir_escaped}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>"""
+        return xml_content
+
+    @classmethod
+    def is_boot_limit_task_enabled(cls) -> bool:
+        """Checks if the PowerMaster_BootLimit task exists in Task Scheduler."""
+        try:
+            schtasks = get_system32_exe("schtasks.exe")
+            res = run_command_silent([schtasks, "/query", "/tn", cls.BOOT_TASK_NAME], timeout=3.0)
+            return res.returncode == 0
+        except Exception as e:
+            logger.debug(f"Error querying boot limit task: {e}")
+            return False
+
+    @classmethod
+    def set_boot_limit_task_enabled(cls, enable: bool) -> Tuple[bool, str]:
+        """Creates or removes the Early Boot Limit task in Windows Task Scheduler via COM Schedule.Service."""
+        if not is_admin():
+            return False, "Требуются права Администратора для управления системной задачей BootLimit."
+
+        if not enable:
+            ok, msg = cls._delete_task_com(cls.BOOT_TASK_NAME)
+            if ok:
+                logger.info("Removed PowerMaster_BootLimit from Task Scheduler.")
+                return True, "Системная задача ранней фиксации лимита удалена."
+            return False, msg
+
+        if getattr(sys, "frozen", False):
+            exe_path = Path(sys.executable).resolve()
+            helper_exe = exe_path.parent / "PowerMaster_BootLimit.exe"
+            boot_target = str(helper_exe if helper_exe.exists() else exe_path)
+            if not cls._is_trusted_program_files_target(boot_target):
+                err = f"Отказ регистрации BootLimit (SYSTEM): недоверенный путь {boot_target}"
+                logger.error(err)
+                return False, err
+
+        xml_content = cls.generate_boot_limit_task_xml()
+        ok, msg = cls._register_task_com(cls.BOOT_TASK_NAME, xml_content, TASK_LOGON_SERVICE_ACCOUNT)
+        if ok:
+            logger.info("Registered PowerMaster_BootLimit task in Task Scheduler via COM.")
+            return True, "Системная задача ранней фиксации лимита (BootTrigger) успешно настроена."
+        logger.error(f"Failed to register PowerMaster_BootLimit task: {msg}")
+        return False, msg
+
+    @classmethod
     def is_task_scheduler_enabled(cls) -> bool:
         """Checks if the PowerMaster elevated task exists in Task Scheduler (with TTL cache)."""
         import time
@@ -286,7 +502,8 @@ class AutostartManager:
             return cls._ts_cache
 
         try:
-            res = run_command_silent(["schtasks", "/query", "/tn", cls.TASK_NAME], timeout=3.0)
+            schtasks = get_system32_exe("schtasks.exe")
+            res = run_command_silent([schtasks, "/query", "/tn", cls.TASK_NAME], timeout=3.0)
             status = (res.returncode == 0)
         except Exception as e:
             logger.debug(f"Error querying schtasks: {e}")
@@ -299,124 +516,100 @@ class AutostartManager:
     @classmethod
     def set_task_scheduler_enabled(cls, enable: bool) -> Tuple[bool, str]:
         """
-        Creates or removes the elevated task in Windows Task Scheduler.
-        If current process is non-admin, requests one-time UAC elevation via ShellExecuteW 'runas'.
+        Creates or removes the elevated task in Windows Task Scheduler via COM Schedule.Service.
+        If current process is non-admin, delegates via ShellExecuteExW --set-autostart.
         """
-        import ctypes
-
         cls.invalidate_cache()
 
         if not enable:
             if not is_admin():
-                # Elevate deletion
-                try:
-                    ret = ctypes.windll.shell32.ShellExecuteW(
-                        None,
-                        "runas",
-                        "schtasks.exe",
-                        f'/delete /tn "{cls.TASK_NAME}" /f',
-                        None,
-                        0,  # SW_HIDE
-                    )
-                    if ret > 32:
-                        cls.invalidate_cache()
-                        return True, "Запрос на удаление задачи отправлен через UAC."
-                    return False, f"UAC запрос отклонен (код {ret})."
-                except Exception as e:
-                    return False, f"Ошибка вызова UAC элевации: {e}"
+                return cls._run_elevated_set_autostart("none")
 
-            try:
-                res = run_command_silent(
-                    ["schtasks", "/delete", "/tn", cls.TASK_NAME, "/f"],
-                    timeout=5.0,
-                )
-                cls.invalidate_cache()
-                if res.returncode == 0:
-                    logger.info("Removed PowerMaster from Task Scheduler.")
-                    return True, "Автозапуск через Планировщик задач отключен."
-                return False, f"Ошибка удаления задачи: {res.stderr}"
-            except Exception as e:
-                return False, f"Исключение при удалении задачи: {e}"
-
-        # Enable elevated task
-        xml_content = cls.generate_task_scheduler_xml()
-        tmp_xml = None
-        try:
-            with tempfile.NamedTemporaryFile("w", encoding="utf-16", suffix=".xml", delete=False) as f:
-                tmp_xml = f.name
-                f.write(xml_content)
-
-            if not is_admin():
-                # One-time UAC prompt to import XML into Task Scheduler
-                ret = ctypes.windll.shell32.ShellExecuteW(
-                    None,
-                    "runas",
-                    "schtasks.exe",
-                    f'/create /tn "{cls.TASK_NAME}" /xml "{tmp_xml}" /f',
-                    None,
-                    0,  # SW_HIDE
-                )
-                if ret > 32:
-                    cls.set_enabled(False)
-                    cls.invalidate_cache()
-                    logger.info("Task Scheduler registration requested via elevated ShellExecuteW.")
-                    return True, "Автозапуск через Планировщик задач запрошен через UAC."
-                else:
-                    return False, f"Пользователь отклонил UAC запрос (код {ret})."
-
-            res = run_command_silent(
-                ["schtasks", "/create", "/tn", cls.TASK_NAME, "/xml", tmp_xml, "/f"],
-                timeout=5.0,
-            )
+            ok, msg = cls._delete_task_com(cls.TASK_NAME)
             cls.invalidate_cache()
-            if res.returncode == 0:
-                logger.info("Registered PowerMaster elevated task in Task Scheduler.")
-                cls.set_enabled(False)
-                return True, "Автозапуск с повышенными правами (без окон UAC) успешно настроен в Планировщике задач."
-            else:
-                return False, f"Ошибка создания задачи: {res.stderr or res.stdout}"
-        except Exception as e:
-            return False, f"Исключение при регистрации в Планировщике: {e}"
-        finally:
-            if tmp_xml and os.path.exists(tmp_xml):
-                try:
-                    import time
-                    time.sleep(0.5)
-                    os.unlink(tmp_xml)
-                except Exception:
-                    pass
+            if ok:
+                logger.info("Removed PowerMaster from Task Scheduler.")
+                cls.set_boot_limit_task_enabled(False)
+                return True, "Автозапуск через Планировщик задач отключен."
+            return False, msg
+
+        if not is_admin():
+            return cls._run_elevated_set_autostart("admin")
+
+        if getattr(sys, "frozen", False) and not cls._is_trusted_program_files_target(sys.executable):
+            err = f"Отказ регистрации HighestAvailable: недоверенный путь {sys.executable}"
+            logger.error(err)
+            return False, err
+
+        xml_content = cls.generate_task_scheduler_xml()
+        ok, msg = cls._register_task_com(cls.TASK_NAME, xml_content, TASK_LOGON_INTERACTIVE_TOKEN)
+        cls.invalidate_cache()
+        if ok:
+            logger.info("Registered PowerMaster elevated task in Task Scheduler via COM.")
+            cls.set_enabled(False)
+            ok_boot, msg_boot = cls.set_boot_limit_task_enabled(True)
+            if not ok_boot:
+                logger.error(f"BootLimit task registration failed during admin autostart setup: {msg_boot}")
+            return True, "Автозапуск с повышенными правами (без окон UAC) успешно настроен в Планировщике задач."
+        return False, msg
 
     @classmethod
     def auto_heal_autostart_task(cls) -> Tuple[bool, str]:
         r"""
         Self-healing routine when running with Administrator privileges:
-        1. Checks if the Task Scheduler task 'PowerMaster_ASUS_Autostart' exists.
-        2. If it points to an obsolete path (e.g. C:\Program Files (x86)\... or different from current sys.executable),
-           updates the task to point to the current executable.
-        3. Cleans up legacy files in C:\Program Files (x86)\PowerMaster_ASUS if they exist.
+        1. Checks 'PowerMaster_ASUS_Autostart' and 'PowerMaster_BootLimit'.
+        2. Updates tasks if they point to obsolete Program Files (x86), temporary _MEI,
+           or a different executable path (e.g. after migration from %LOCALAPPDATA% to Program Files).
+        3. Removes redundant HKCU Run entry and legacy Program Files (x86) directory.
         """
         if not is_admin():
             return False, "Требуются права Администратора."
 
         try:
-            res = run_command_silent(["schtasks", "/query", "/tn", cls.TASK_NAME, "/xml"], timeout=4.0)
+            schtasks = get_system32_exe("schtasks.exe")
+            res = run_command_silent([schtasks, "/query", "/tn", cls.TASK_NAME, "/xml"], timeout=4.0)
             if res.returncode == 0 and res.stdout:
                 current_exe = sys.executable
-                # Check if task points to an obsolete path, Program Files, or temporary _MEI path
                 stdout_lower = res.stdout.lower()
-                if "program files" in stdout_lower or "_mei" in stdout_lower or (
-                    getattr(sys, "frozen", False) and (current_exe.lower() not in stdout_lower or "--tray" not in stdout_lower)
+                if (
+                    "program files (x86)" in stdout_lower
+                    or "_mei" in stdout_lower
+                    or (
+                        getattr(sys, "frozen", False)
+                        and (current_exe.lower() not in stdout_lower or "--tray" not in stdout_lower)
+                    )
                 ):
-                    logger.info(f"Task Scheduler points to outdated/temporary executable or missing --tray. Auto-healing to: {current_exe} --tray")
+                    logger.info(
+                        f"Task Scheduler points to outdated/temporary executable or missing --tray. "
+                        f"Auto-healing to: {current_exe} --tray"
+                    )
                     cls.set_task_scheduler_enabled(True)
-                # Deduplicate: if Task Scheduler is active, ensure duplicate registry entry is removed
+                # Ensure Early Boot Limit task exists and points to the expected boot executable (native helper if present)
+                boot_res = run_command_silent([schtasks, "/query", "/tn", cls.BOOT_TASK_NAME, "/xml"], timeout=4.0)
+                boot_xml_lower = (boot_res.stdout or "").lower()
+                expected_boot_exe = current_exe
+                if getattr(sys, "frozen", False):
+                    helper_path = Path(current_exe).resolve().parent / "PowerMaster_BootLimit.exe"
+                    if helper_path.exists():
+                        expected_boot_exe = str(helper_path)
+                if (
+                    boot_res.returncode != 0
+                    or "program files (x86)" in boot_xml_lower
+                    or "_mei" in boot_xml_lower
+                    or not any(u in boot_xml_lower for u in ("s-1-5-18", "system", "система"))
+                    or "logontype" in boot_xml_lower
+                    or "eventtrigger" not in boot_xml_lower
+                    or "kernel-power" not in boot_xml_lower
+                    or (getattr(sys, "frozen", False) and expected_boot_exe.lower() not in boot_xml_lower)
+                ):
+                    cls.set_boot_limit_task_enabled(True)
                 if cls.is_enabled():
                     cls.set_enabled(False)
                     logger.info("Cleaned up redundant registry autostart (Task Scheduler is active).")
         except Exception as e:
             logger.debug(f"Error checking/healing task scheduler: {e}")
 
-        # Check and remove legacy Program Files (x86) folder
+        # Clean up legacy 32-bit Program Files (x86) folder only (never touch 64-bit Program Files!)
         try:
             legacy_dir = Path(r"C:\Program Files (x86)\PowerMaster_ASUS")
             if legacy_dir.exists():

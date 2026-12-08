@@ -102,35 +102,37 @@ class TestUpdaterAndIconsTZ29(unittest.TestCase):
 
     def test_7_inno_setup_command_generation(self):
         """
-        Тест 7: Проверка генерации ключей запуска Inno Setup.
+        Тест 7: Проверка генерации ключей запуска Inno Setup через ShellExecuteW (без Popen fallback).
         """
         from unittest.mock import patch
         setup_exe = "C:\\Temp\\PowerMaster_Setup.exe"
 
-        # Test silent mode fallback to subprocess
-        with patch('updater.subprocess.Popen') as mock_popen, \
+        with patch('win32_native.shell32.ShellExecuteW', return_value=42) as mock_se, \
              patch('updater.os.path.exists', return_value=True):
-            # Also mock ctypes to trigger the fallback
-            with patch.dict('sys.modules', {'ctypes': None}):
-                GitHubPrivateUpdater.execute_inno_setup(setup_exe, silent=True)
-                mock_popen.assert_called_once()
-                args = mock_popen.call_args[0][0]
-                self.assertEqual(args[0], setup_exe)
-                self.assertIn("/SILENT", args)
-                self.assertIn("/FORCECLOSEAPPLICATIONS", args)
-                self.assertIn("/NORESTART", args)
+            ok = GitHubPrivateUpdater.execute_inno_setup(setup_exe, silent=True)
+            self.assertTrue(ok)
+            mock_se.assert_called_once()
+            args = mock_se.call_args[0]
+            self.assertEqual(args[1], "open")
+            self.assertEqual(args[2], setup_exe)
+            self.assertIn("/SILENT", args[3])
+            self.assertIn("/FORCECLOSEAPPLICATIONS", args[3])
+            self.assertIn("/NORESTART", args[3])
 
-        # Test non-silent mode
-        with patch('updater.subprocess.Popen') as mock_popen, \
+        with patch('win32_native.shell32.ShellExecuteW', return_value=42) as mock_se, \
              patch('updater.os.path.exists', return_value=True):
-            with patch.dict('sys.modules', {'ctypes': None}):
-                GitHubPrivateUpdater.execute_inno_setup(setup_exe, silent=False)
-                mock_popen.assert_called_once()
-                args = mock_popen.call_args[0][0]
-                self.assertEqual(args[0], setup_exe)
-                self.assertIn("/CLOSEAPPLICATIONS", args)
-                self.assertIn("/FORCECLOSEAPPLICATIONS", args)
-                self.assertIn("/NORESTART", args)
+            ok = GitHubPrivateUpdater.execute_inno_setup(setup_exe, silent=False)
+            self.assertTrue(ok)
+            args = mock_se.call_args[0]
+            self.assertIn("/CLOSEAPPLICATIONS", args[3])
+            self.assertIn("/FORCECLOSEAPPLICATIONS", args[3])
+            self.assertIn("/NORESTART", args[3])
+
+        # При отказе UAC (ret <= 32) возвращается False без Popen fallback
+        with patch('win32_native.shell32.ShellExecuteW', return_value=5), \
+             patch('updater.os.path.exists', return_value=True):
+            ok = GitHubPrivateUpdater.execute_inno_setup(setup_exe, silent=True)
+            self.assertFalse(ok)
 
     def test_8_tile_icon_generation_and_coverage(self):
         """
@@ -390,6 +392,72 @@ class TestUpdaterAndIconsTZ29(unittest.TestCase):
             extract_sha256(body, asset_name="PowerMaster_ASUS_Portable.exe"),
             portable_hash
         )
+
+    def test_15_download_installer_rejects_missing_or_malformed_sha256(self):
+        """
+        Тест 15: Fail-Closed защита при отсутствии или повреждении SHA-256 в описании релиза.
+        Загрузка прерывается ДО начала сетевого скачивания, временные файлы не создаются.
+        """
+        from updater import GitHubPrivateUpdater, GitHubReleaseInfo
+        from unittest.mock import patch, MagicMock
+
+        updater = GitHubPrivateUpdater(current_version="0.2.0")
+        for bad_hash in (None, "", "   ", "not-a-valid-hash", "12345"):
+            info = GitHubReleaseInfo(
+                tag_name="v0.3.0",
+                version="0.3.0",
+                name="Release 0.3.0",
+                body="test",
+                asset_id=123,
+                asset_name="PowerMaster_ASUS_Setup.exe",
+                asset_size=1024,
+                download_url="http://mock",
+                is_newer=True,
+                expected_sha256=bad_hash
+            )
+            mock_opener = MagicMock()
+            with patch("urllib.request.build_opener", return_value=mock_opener):
+                ok, err = updater.download_installer(info)
+                self.assertFalse(ok)
+                self.assertIn("Fail-Closed", err)
+                # Network download was never initiated
+                mock_opener.open.assert_not_called()
+
+    def test_16_shared_read_lock_and_release_uses_win32_native(self):
+        """
+        Тест 16: Проверка удержания FILE_SHARE_READ и корректного закрытия хэндла через win32_native.kernel32.
+        """
+        import ctypes
+        import tempfile
+        import win32_native
+
+        self.assertEqual(win32_native.kernel32.CloseHandle.argtypes, [ctypes.c_void_p])
+        self.assertEqual(win32_native.shell32.ShellExecuteW.argtypes[0], ctypes.c_void_p)
+
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(b"lock-test")
+            tmp_path = tf.name
+
+        try:
+            GitHubPrivateUpdater.release_locked_handle()
+            h = GitHubPrivateUpdater._open_shared_read_lock(tmp_path)
+            self.assertIsNotNone(h)
+            GitHubPrivateUpdater._active_lock_handle = h
+
+            # Пока хэндл удерживается с FILE_SHARE_READ, удаление файла на Windows должно быть заблокировано
+            with self.assertRaises(PermissionError):
+                os.unlink(tmp_path)
+
+            GitHubPrivateUpdater.release_locked_handle()
+            self.assertIsNone(GitHubPrivateUpdater._active_lock_handle)
+
+            # После release_locked_handle файл должен свободно удаляться
+            os.unlink(tmp_path)
+            self.assertFalse(os.path.exists(tmp_path))
+        finally:
+            GitHubPrivateUpdater.release_locked_handle()
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
 
 if __name__ == "__main__":
     unittest.main()

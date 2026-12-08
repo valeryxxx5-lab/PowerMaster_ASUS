@@ -12,16 +12,53 @@ try:
     @pytest.fixture(autouse=True)
     def clean_tkinter_state():
         yield
-        if hasattr(tk, "_default_root"):
-            tk._default_root = None
         try:
-            from settings_dialog import SettingsWindow
-            SettingsWindow._instance = None
+            from tray_app import PowerMasterTrayApp
+            if hasattr(PowerMasterTrayApp, "_active_instances"):
+                for app in list(PowerMasterTrayApp._active_instances):
+                    try:
+                        app._is_running = False
+                        if hasattr(app, "_watcher") and app._watcher:
+                            app._watcher.stop()
+                    except Exception:
+                        pass
+                PowerMasterTrayApp._active_instances.clear()
         except Exception:
             pass
         try:
-            from dashboard import DashboardWindow
-            DashboardWindow._instance = None
+            from settings_dialog import SettingsWindow
+            inst_s = SettingsWindow._instance
+            if inst_s is not None:
+                SettingsWindow._instance = None
+                s_root = getattr(inst_s, "root", None)
+                if s_root is not None:
+                    try:
+                        s_root.quit()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            from dashboard import DashboardWindow, _prewarm_thread
+            inst = DashboardWindow._instance
+            if inst is not None:
+                DashboardWindow._instance = None
+                root = getattr(inst, "root", None)
+                if root is not None:
+                    try:
+                        root.after(0, inst._on_close)
+                    except Exception:
+                        try:
+                            root.quit()
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        inst._on_close()
+                    except Exception:
+                        pass
+            if _prewarm_thread is not None and _prewarm_thread.is_alive():
+                _prewarm_thread.join(timeout=0.5)
         except Exception:
             pass
 except ImportError:

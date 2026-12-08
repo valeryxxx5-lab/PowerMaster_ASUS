@@ -31,16 +31,9 @@ from config import (
     ASUS_WMI_METHOD_GET,
     ASUS_DEVICE_ID_THERMAL_POLICY,
 )
+from win32_native import get_system32_exe, invoke_atkacpi_devs, is_admin
 
 logger = logging.getLogger("PowerMaster.Thermal")
-
-
-def is_admin() -> bool:
-    """Returns True if the current process has Administrator privileges."""
-    try:
-        return ctypes.windll.shell32.IsUserAnAdmin() != 0
-    except Exception:
-        return False
 
 
 class AsusThermalController:
@@ -105,9 +98,11 @@ class AsusThermalController:
         """PowerShell CIM fallback for get_thermal_policy."""
         import time
         try:
+            ps_exe = get_system32_exe("powershell.exe")
             cmd = [
-                "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                ps_exe, "-NoProfile", "-NonInteractive", "-Command",
                 (
+                    f"$ErrorActionPreference = 'Stop'; "
                     f"$obj = Get-CimInstance -Namespace '{ASUS_WMI_NAMESPACE}' -ClassName '{ASUS_WMI_CLASS}'; "
                     f"$r = Invoke-CimMethod -InputObject $obj -MethodName '{ASUS_WMI_METHOD_GET}' "
                     f"-Arguments @{{Device_ID=[uint32]{ASUS_DEVICE_ID_THERMAL_POLICY}}}; "
@@ -141,59 +136,11 @@ class AsusThermalController:
     @classmethod
     def _ioctl_set(cls, mode: int) -> Tuple[bool, str]:
         r"""Sets ASUS EC Thermal Policy via direct kernel IOCTL (\\.\ATKACPI\ASLDSRV)."""
-        import struct
-        kernel32 = ctypes.windll.kernel32
-        kernel32.CreateFileW.argtypes = [
-            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-            ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p
-        ]
-        kernel32.CreateFileW.restype = wintypes.HANDLE
-        kernel32.DeviceIoControl.argtypes = [
-            wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
-            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p
-        ]
-        kernel32.DeviceIoControl.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-
-        try:
-            h_device = kernel32.CreateFileW(
-                r"\\.\ATKACPI\ASLDSRV",
-                0xC0000000,
-                0x00000003,
-                None,
-                3,
-                0,
-                None,
-            )
-            invalid_h = wintypes.HANDLE(-1).value
-            if h_device == invalid_h or h_device == 0 or h_device is None:
-                return False, "ASUS ACPI device not found"
-            try:
-                in_buf = struct.pack("<IIII", 0x53564544, 8, ASUS_DEVICE_ID_THERMAL_POLICY, int(mode))
-                out_buf = ctypes.create_string_buffer(1024)
-                bytes_returned = ctypes.c_ulong(0)
-                success = ctypes.windll.kernel32.DeviceIoControl(
-                    h_device,
-                    0x0022240C,
-                    in_buf,
-                    len(in_buf),
-                    out_buf,
-                    len(out_buf),
-                    ctypes.byref(bytes_returned),
-                    None,
-                )
-                if success:
-                    res_val = struct.unpack("<I", out_buf.raw[:4])[0]
-                    if res_val == 1:
-                        cls._breaker_until = 0.0
-                        return True, f"EC Thermal Policy -> {mode} (ACPI IOCTL)"
-                    return False, f"IOCTL returned {res_val}"
-                return False, f"DeviceIoControl failed (WinError {ctypes.GetLastError()})"
-            finally:
-                ctypes.windll.kernel32.CloseHandle(h_device)
-        except Exception as e:
-            return False, f"IOCTL exception: {e}"
+        ok, msg = invoke_atkacpi_devs(ASUS_DEVICE_ID_THERMAL_POLICY, int(mode))
+        if ok:
+            cls._breaker_until = 0.0
+            return True, f"EC Thermal Policy -> {mode} (ACPI IOCTL)"
+        return False, msg
 
     @classmethod
     def set_thermal_policy(cls, mode: int) -> Tuple[bool, str]:
@@ -230,10 +177,17 @@ class AsusThermalController:
                         in_p = inst.Methods_(ASUS_WMI_METHOD_SET).InParameters.SpawnInstance_()
                         in_p.Properties_.Item("Device_ID").Value = ASUS_DEVICE_ID_THERMAL_POLICY
                         in_p.Properties_.Item("Control_status").Value = mode
-                        inst.ExecMethod_(ASUS_WMI_METHOD_SET, in_p)
-                        cls._breaker_until = 0.0
-                        logger.info(f"EC Thermal Policy set to {mode} via WMI DEVS")
-                        return True, f"EC Thermal Policy -> {mode}"
+                        out_p = inst.ExecMethod_(ASUS_WMI_METHOD_SET, in_p)
+                        res_val = None
+                        try:
+                            res_val = out_p.Properties_.Item("result").Value
+                        except Exception:
+                            res_val = 1
+                        if res_val == 1:
+                            cls._breaker_until = 0.0
+                            logger.info(f"EC Thermal Policy set to {mode} via WMI DEVS")
+                            return True, f"EC Thermal Policy -> {mode}"
+                        return False, f"WMI DEVS returned {res_val}"
                     return False, "No WMI instance found"
                 except Exception as e:
                     logger.warning(f"WMI set_thermal_policy error: {e} — falling back to CIM")
@@ -246,13 +200,17 @@ class AsusThermalController:
         """PowerShell CIM fallback for set_thermal_policy."""
         import time
         try:
+            ps_exe = get_system32_exe("powershell.exe")
             cmd = [
-                "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                ps_exe, "-NoProfile", "-NonInteractive", "-Command",
                 (
+                    f"$ErrorActionPreference = 'Stop'; "
                     f"$obj = Get-CimInstance -Namespace '{ASUS_WMI_NAMESPACE}' -ClassName '{ASUS_WMI_CLASS}'; "
+                    f"if ($null -eq $obj) {{ throw 'WMI instance not found' }}; "
                     f"$r = Invoke-CimMethod -InputObject $obj -MethodName '{ASUS_WMI_METHOD_SET}' "
                     f"-Arguments @{{Device_ID=[uint32]{ASUS_DEVICE_ID_THERMAL_POLICY}; Control_status=[uint32]{mode}}}; "
-                    f"$r.result"
+                    f"if ([int]$r.result -ne 1) {{ throw \"DEVS returned $($r.result)\" }}; "
+                    f"Write-Output 'SUCCESS:1'"
                 ),
             ]
             flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
@@ -265,7 +223,7 @@ class AsusThermalController:
                 encoding="utf-8",
                 errors="replace",
             )
-            if proc.returncode == 0:
+            if proc.returncode == 0 and "SUCCESS:1" in proc.stdout:
                 cls._breaker_until = 0.0
                 logger.info(f"EC Thermal Policy set to {mode} via CIM")
                 try:

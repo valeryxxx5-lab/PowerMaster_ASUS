@@ -826,8 +826,9 @@ class TestAutostartManager(unittest.TestCase):
 
     @patch("autostart.is_admin", return_value=True)
     @patch("autostart.run_command_silent")
+    @patch("autostart.AutostartManager.set_boot_limit_task_enabled", return_value=(True, "Boot OK"))
     @patch("autostart.AutostartManager.set_task_scheduler_enabled")
-    def test_auto_heal_autostart_task(self, mock_set_ts, mock_run, mock_admin):
+    def test_auto_heal_autostart_task(self, mock_set_ts, mock_set_boot, mock_run, mock_admin):
         # Case 1: XML contains outdated Program Files path -> triggers heal
         mock_run.return_value = MagicMock(returncode=0, stdout='<Command>"C:\\Program Files (x86)\\PowerMaster.exe"</Command>')
         ok, msg = AutostartManager.auto_heal_autostart_task()
@@ -954,6 +955,21 @@ class TestAudit2Enhancements(unittest.TestCase):
             self.assertFalse(watcher.is_display_off, "Display off state must reset to False on resume")
             mock_check.assert_called_once()
 
+    def test_display_off_not_reset_on_low_idle_in_snapshot(self):
+        """GUID_CONSOLE_DISPLAY_STATE=0 must NOT be reset by take_snapshot() when idle_sec < 30."""
+        watcher = PowerWatcher()
+        with patch.object(watcher, "check_and_apply"):
+            watcher._on_broadcast_event("display", 0)
+        self.assertTrue(watcher.is_display_off)
+
+        with patch.object(PowerWatcher, "get_power_status", return_value=(True, 100)), \
+             patch.object(PowerWatcher, "get_user_idle_seconds", return_value=5.0), \
+             patch.object(watcher, "find_active_game_process", return_value=None), \
+             patch("power_watcher.PowerPlanManager.get_active_plan", return_value=(GUID_BALANCED, "Balanced")):
+            snap = watcher.take_snapshot()
+        self.assertTrue(snap.is_display_off)
+        self.assertTrue(watcher.is_display_off)
+
     @patch("os.sep", "\\")
     def test_game_path_matching_optimizations(self):
         """Verifies correct path matching behavior for exact directories and subdirectories using the new tuple logic."""
@@ -979,18 +995,15 @@ class TestAudit2Enhancements(unittest.TestCase):
         self.assertFalse(watcher._is_game_path("D:\\SteamLibrary2\\app.exe"))
 
     def test_elevated_schtasks_handling(self):
-        """Recommendation 2.1: AutostartManager schtasks elevation support."""
-        # Non-admin elevation path uses ShellExecuteW runas
+        """Recommendation 2.1: AutostartManager non-admin elevation uses ShellExecuteExW --set-autostart."""
         with patch("autostart.is_admin", return_value=False), \
-             patch("ctypes.windll.shell32.ShellExecuteW", return_value=42) as mock_shell:
+             patch("autostart.shell_execute_wait", return_value=(True, 0, "OK")) as mock_exec:
             ok, msg = AutostartManager.set_task_scheduler_enabled(True)
             self.assertTrue(ok)
-            mock_shell.assert_called_once()
-            args = mock_shell.call_args[0]
-            self.assertEqual(args[1], "runas")
-            self.assertEqual(args[2], "schtasks.exe")
-            self.assertIn("/create", args[3])
-            self.assertIn("/xml", args[3])
+            mock_exec.assert_called_once()
+            args = mock_exec.call_args[0]
+            self.assertEqual(args[0], "runas")
+            self.assertIn("--set-autostart admin", args[2])
 
     def test_pyinstaller_spec_and_build_script(self):
         """Recommendation 2.4: PyInstaller build spec and script presence."""
@@ -1010,6 +1023,7 @@ class TestSingleInstanceTakeover(unittest.TestCase):
     def test_shutdown_event_name(self):
         self.assertIn("PowerMaster_ASUS_Shutdown_Event", SHUTDOWN_EVENT_NAME)
 
+    @patch("main.SHUTDOWN_EVENT_NAME", r"Local\PowerMaster_Test_Shutdown_Event")
     def test_signal_shutdown_existing_safe(self):
         # Should execute safely without uncaught exceptions regardless of whether event exists
         res = signal_shutdown_existing()
@@ -1156,11 +1170,12 @@ class TestThreadSafetyAndComLifecycle(unittest.TestCase):
 
         self.assertEqual(len(errors), 0, f"Thread safety errors encountered: {errors}")
 
+    @patch("asus_battery.AsusBatteryController.set_charge_limit_direct", return_value=(True, "OK"))
     @patch.object(config, "set", return_value=True)
     @patch("power_plan.PowerPlanManager.set_perf_boost_mode", return_value=(True, "OK"))
     @patch("asus_thermal.AsusThermalController.set_thermal_policy", return_value=(True, "OK"))
     @patch("power_plan.PowerPlanManager.set_active_plan", return_value=(True, "OK"))
-    def test_power_watcher_fsm_concurrent(self, mock_set_plan, mock_thermal, mock_set_boost, mock_config_set):
+    def test_power_watcher_fsm_concurrent(self, mock_set_plan, mock_thermal, mock_set_boost, mock_config_set, mock_batt_limit):
         """Tests PowerWatcher FSM state mutations under concurrent thread execution."""
         import threading
         watcher = PowerWatcher()
@@ -1340,7 +1355,7 @@ class TestAsusThermalController(unittest.TestCase):
         from asus_thermal import AsusThermalController
         mock_proc = MagicMock()
         mock_proc.returncode = 0
-        mock_proc.stdout = "1"
+        mock_proc.stdout = "SUCCESS:1"
         mock_run.return_value = mock_proc
         ok, msg = AsusThermalController._cim_set(2)
         self.assertTrue(ok)
@@ -1663,6 +1678,110 @@ class TestAsusServicesAndBatteryGuard(unittest.TestCase):
             with open(cfg_path, "r", encoding="utf-8") as f:
                 saved3 = json.load(f)
             self.assertTrue(saved3["github_token"].startswith(DPAPI_PREFIX))
+
+
+class TestVersion0262Features(unittest.TestCase):
+    """Unit tests for v0.2.62-beta features: Fast IOCTL shutdown, Deep Idle, Async Telemetry."""
+
+    def test_config_version_and_deep_idle_defaults(self):
+        from config import APP_VERSION, config
+        self.assertEqual(APP_VERSION, "0.2.66")
+        self.assertTrue(config.enable_deep_idle)
+        self.assertEqual(config.deep_idle_timeout_seconds, 180)
+        self.assertTrue(config.deep_idle_aura_off)
+        self.assertTrue(config.deep_idle_aspm_enabled)
+        self.assertEqual(config.deep_idle_perf_epp, 100)
+
+    @patch("asus_battery.AsusBatteryController._execute_ioctl_devs")
+    @patch("asus_battery.AsusBatteryController._sync_registry")
+    def test_fast_ioctl_only_success(self, mock_sync, mock_ioctl):
+        from asus_battery import AsusBatteryController
+        mock_ioctl.return_value = (True, "OK")
+        ok, msg = AsusBatteryController.set_charge_limit_direct(60, fast_ioctl_only=True)
+        self.assertTrue(ok)
+        mock_sync.assert_called_with(60)
+
+    @patch("asus_battery.AsusBatteryController._execute_ioctl_devs")
+    @patch("asus_battery.AsusBatteryController._sync_registry")
+    @patch("win32com.client.Dispatch")
+    def test_fast_ioctl_only_bypasses_wmi_on_failure(self, mock_wmi, mock_sync, mock_ioctl):
+        from asus_battery import AsusBatteryController
+        mock_ioctl.return_value = (False, "Device not found")
+        ok, msg = AsusBatteryController.set_charge_limit_direct(60, fast_ioctl_only=True)
+        self.assertFalse(ok)
+        self.assertIn("Fast IOCTL only", msg)
+        mock_wmi.assert_not_called()
+        mock_sync.assert_called_with(60)
+
+    @patch("asus_battery.AsusBatteryController._execute_ioctl_devs")
+    def test_keyboard_backlight_direct(self, mock_ioctl):
+        from asus_battery import AsusBatteryController
+        mock_ioctl.return_value = (True, "OK")
+        ok, msg = AsusBatteryController.set_keyboard_backlight_direct(0)
+        self.assertTrue(ok)
+        self.assertEqual(mock_ioctl.call_count, 2)
+        # Check calls for both 0x00050021 (brightness) and 0x00100056 (aura)
+        calls = mock_ioctl.call_args_list
+        self.assertEqual(calls[0][0], (AsusBatteryController.DEVICE_ID_KBD_BACKLIGHT, 0))
+        self.assertEqual(calls[1][0], (AsusBatteryController.DEVICE_ID_AURA_STATE, 0))
+
+    @patch("power_plan.powrprof")
+    def test_power_plan_aspm_and_epp(self, mock_powrprof):
+        from power_plan import PowerPlanManager
+        mock_powrprof.PowerWriteACValueIndex.return_value = 0
+        mock_powrprof.PowerWriteDCValueIndex.return_value = 0
+        mock_powrprof.PowerSetActiveScheme.return_value = 0
+
+        ok_aspm, _ = PowerPlanManager.set_pcie_aspm(2, activate=False)
+        self.assertTrue(ok_aspm)
+        self.assertEqual(mock_powrprof.PowerWriteACValueIndex.call_count, 1)
+
+        ok_epp, _ = PowerPlanManager.set_perf_epp(100, activate=False)
+        self.assertTrue(ok_epp)
+        self.assertEqual(mock_powrprof.PowerWriteACValueIndex.call_count, 2)
+
+        # Batch helper
+        ok_batch = PowerPlanManager.apply_deep_idle_power_tweaks()
+        self.assertTrue(ok_batch)
+
+    def test_power_watcher_deep_idle_transitions(self):
+        from power_watcher import PowerWatcher
+        from config import GUID_POWER_SAVER, GUID_BALANCED
+
+        with patch("power_plan.PowerPlanManager.set_active_plan") as mock_set_plan, \
+             patch("power_plan.PowerPlanManager.get_active_plan", return_value=(GUID_BALANCED, "Balanced")), \
+             patch("power_plan.PowerPlanManager.apply_deep_idle_power_tweaks") as mock_tweaks, \
+             patch("asus_battery.AsusBatteryController.set_keyboard_backlight_direct") as mock_aura:
+
+            watcher = PowerWatcher()
+            self.assertFalse(watcher.is_deep_idle)
+
+            # Enter Deep Idle
+            watcher._enter_deep_idle()
+            self.assertTrue(watcher.is_deep_idle)
+            mock_set_plan.assert_called_with(GUID_POWER_SAVER)
+            mock_tweaks.assert_called_once()
+            mock_aura.assert_called_with(0)
+
+            # Exit Deep Idle
+            watcher._exit_deep_idle()
+            self.assertFalse(watcher.is_deep_idle)
+            mock_aura.assert_called_with(1)
+
+    def test_telemetry_snapshot_and_worker_pause(self):
+        import threading
+        from dashboard import TelemetrySnapshot, TelemetryWorkerThread
+        snap = TelemetrySnapshot(cpu_pct=15.5, cpu_freq_ghz=3.2, gpu_pct=5)
+        self.assertEqual(snap.cpu_pct, 15.5)
+        self.assertEqual(snap.cpu_freq_ghz, 3.2)
+        self.assertEqual(snap.gpu_pct, 5)
+
+        active_ev = threading.Event()
+        stop_ev = threading.Event()
+        worker = TelemetryWorkerThread(lambda: snap, active_ev, stop_ev)
+        # Verify worker initializes and holds default snapshot
+        s = worker.get_snapshot()
+        self.assertEqual(s.cpu_pct, 0.0)
 
 
 def run_tests():

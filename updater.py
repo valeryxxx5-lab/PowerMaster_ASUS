@@ -126,12 +126,16 @@ def extract_sha256(
     asset_digest: Optional[str] = None,
     asset_name: Optional[str] = None,
 ) -> Optional[str]:
-    """Извлекает ожидаемый SHA-256 дайджест из текста релиза (с привязкой к имени файла) или поля digest GitHub API."""
+    """Извлекает ожидаемый SHA-256 дайджест: приоритетно из поля digest GitHub API, затем из текста релиза."""
+    if asset_digest and isinstance(asset_digest, str):
+        clean_dg = asset_digest.strip().lower()
+        if clean_dg.startswith("sha256:") and len(clean_dg) == 71:
+            cand = clean_dg.split(":", 1)[1]
+            if len(cand) == 64 and all(c in "0123456789abcdef" for c in cand):
+                return cand
+
     if body and asset_name:
-        # Поиск хэша конкретного файла, например:
-        # - **PowerMaster_ASUS_Setup.exe:** `1dd0457c...`
-        # - PowerMaster_ASUS_Setup.exe: 1dd0457c...
-        specific_pat = re.compile(rf"{re.escape(asset_name)}[^\na-fA-F0-9]*([a-fA-F0-9]{{64}})", re.IGNORECASE)
+        specific_pat = re.compile(rf"{re.escape(asset_name)}[^\n]*?\b([a-fA-F0-9]{{64}})\b", re.IGNORECASE)
         match = specific_pat.search(body)
         if match:
             cand = match.group(1).lower()
@@ -144,22 +148,38 @@ def extract_sha256(
             cand = (match.group(1) or match.group(2)).lower()
             if len(cand) == 64 and all(c in "0123456789abcdef" for c in cand):
                 return cand
-    if asset_digest and isinstance(asset_digest, str):
-        clean_dg = asset_digest.strip().lower()
-        if clean_dg.startswith("sha256:") and len(clean_dg) == 71:
-            cand = clean_dg.split(":", 1)[1]
-            if len(cand) == 64 and all(c in "0123456789abcdef" for c in cand):
-                return cand
     return None
 
 class NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
     """
     Критический обработчик редиректов:
-    При перенаправлении 302 Found на AWS S3 (objects.githubusercontent.com)
-    ОБЯЗАТЕЛЬНО удаляет заголовок Authorization (в headers и unredirected_hdrs),
-    чтобы избежать ошибки 400 Bad Request 'Only one auth mechanism allowed'.
+    1. Разрешает редиректы ТОЛЬКО на https:// и доверенные домены (github.com, *.githubusercontent.com, *.s3.amazonaws.com).
+    2. Удаляет заголовок Authorization (в headers и unredirected_hdrs),
+       чтобы избежать утечки PAT и ошибки 400 Bad Request 'Only one auth mechanism allowed'.
     """
+    @staticmethod
+    def _is_allowed_redirect_url(url: str) -> bool:
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(url)
+            if parsed.scheme.lower() != "https":
+                return False
+            host = (parsed.hostname or "").lower()
+            if not host:
+                return False
+            if host == "github.com":
+                return True
+            if host.endswith(".githubusercontent.com") or host == "githubusercontent.com":
+                return True
+            if host.endswith(".s3.amazonaws.com"):
+                return True
+            return False
+        except Exception:
+            return False
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not self._is_allowed_redirect_url(newurl):
+            raise urllib.error.URLError(f"Blocked untrusted redirect URL: {newurl}")
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
             # Регистронезависимое удаление из headers
@@ -179,17 +199,30 @@ class GitHubPrivateUpdater:
     """
     REPO_OWNER = "valeryxxx5-lab"
     REPO_NAME = "PowerMaster_ASUS"
+    _active_lock_handle = None
 
     def __init__(self, current_version: str = "1.0.0", token: Optional[str] = None):
         self.current_version = current_version
         self.token = token or os.environ.get("GITHUB_TOKEN") or ""
+        self._locked_handle = None
+
+    @classmethod
+    def release_locked_handle(cls) -> None:
+        if cls._active_lock_handle is not None:
+            try:
+                from win32_native import kernel32
+                if kernel32 is not None:
+                    kernel32.CloseHandle(cls._active_lock_handle)
+            except Exception:
+                pass
+            cls._active_lock_handle = None
 
     def check_for_updates(self) -> Tuple[bool, Optional[GitHubReleaseInfo], str]:
         """
         Запрашивает список релизов через GitHub API (включая prerelease).
+        Фильтрует draft=True и релизы без Setup.exe, выбирает максимальный SemVer.
         Возвращает (has_update, release_info, message).
         """
-        # Используем /releases (список) а не /releases/latest — /latest пропускает prerelease
         url = f"https://api.github.com/repos/{self.REPO_OWNER}/{self.REPO_NAME}/releases?per_page=10"
         headers = {
             "Accept": "application/vnd.github+json",
@@ -217,26 +250,43 @@ class GitHubPrivateUpdater:
         if not releases_list or not isinstance(releases_list, list):
             return False, None, "В репозитории нет доступных релизов."
 
-        # Берём самый свежий релиз (первый в списке — GitHub сортирует по дате создания)
-        data = releases_list[0]
+        # Фильтруем черновики (draft) и релизы без Setup.exe, затем выбираем максимальный SemVer
+        valid_candidates = []
+        for rel in releases_list:
+            if not isinstance(rel, dict) or rel.get("draft", False):
+                continue
+            assets = rel.get("assets", []) or []
+            found_asset = None
+            for a in assets:
+                aname = str(a.get("name", "")).lower()
+                if aname.endswith(".exe") and "setup" in aname and "portable" not in aname:
+                    found_asset = a
+                    break
+            if found_asset is not None:
+                valid_candidates.append((rel, found_asset))
 
+        if not valid_candidates:
+            # Проверяем, есть ли вообще не-draft релизы, чтобы выдать информативное сообщение
+            non_drafts = [r for r in releases_list if isinstance(r, dict) and not r.get("draft", False)]
+            if non_drafts:
+                tag_name = non_drafts[0].get("tag_name", "")
+                return False, None, f"Релиз {tag_name} найден, но файл Setup.exe в ассетах отсутствует."
+            return False, None, "В репозитории нет доступных релизов."
+
+        # Выбираем релиз с максимальной версией SemVer
+        best_rel, setup_asset = valid_candidates[0]
+        best_ver = str(best_rel.get("tag_name", "")).lstrip("vV")
+        for cand_rel, cand_asset in valid_candidates[1:]:
+            cand_ver = str(cand_rel.get("tag_name", "")).lstrip("vV")
+            if compare_versions(best_ver, cand_ver):
+                best_rel = cand_rel
+                setup_asset = cand_asset
+                best_ver = cand_ver
+
+        data = best_rel
         tag_name = data.get("tag_name", "")
         clean_tag = tag_name.lstrip("vV")
         is_newer = compare_versions(self.current_version, clean_tag)
-
-        # Ищем файл инсталлятора в assets:
-        # Для автоматического бесшовного обновления через тихий запуск Inno Setup (/SILENT)
-        # мы СТРОГО выбираем установочный пакет (Setup.exe), исключая автономные Portable-сборки.
-        assets = data.get("assets", [])
-        setup_asset = None
-        for a in assets:
-            aname = a.get("name", "").lower()
-            if aname.endswith(".exe") and "setup" in aname and "portable" not in aname:
-                setup_asset = a
-                break
-
-        if not setup_asset:
-            return False, None, f"Релиз {tag_name} найден, но файл Setup.exe в ассетах отсутствует."
 
         raw_asset_id = setup_asset.get("id", 0)
         try:
@@ -273,6 +323,60 @@ class GitHubPrivateUpdater:
 
         return is_newer, release_info, msg
 
+    def _get_secure_download_dir(self) -> Tuple[Optional[str], str]:
+        """
+        Возвращает доверенный каталог загрузки:
+        - При is_admin(): C:\\ProgramData\\PowerMaster_ASUS\\Updates\\ с проверкой владельца и отсутствия reparse points.
+        - Без прав админа: tempfile.gettempdir().
+        """
+        try:
+            from win32_native import is_admin, is_reparse_point, is_trusted_system_owner
+            admin = is_admin()
+        except Exception:
+            admin = False
+
+        if admin:
+            prog_data = os.environ.get("ProgramData") or r"C:\ProgramData"
+            updates_dir = os.path.join(prog_data, "PowerMaster_ASUS", "Updates")
+            if os.path.exists(updates_dir) and is_reparse_point(updates_dir):
+                return None, "Каталог обновлений в ProgramData является точкой повторного разбора (reparse point)."
+            os.makedirs(updates_dir, exist_ok=True)
+            if not is_trusted_system_owner(updates_dir):
+                return None, "Недоверенный владелец каталога обновлений в ProgramData."
+            return updates_dir, ""
+
+        return tempfile.gettempdir(), ""
+
+    @staticmethod
+    def _cleanup_old_installers(target_dir: str) -> None:
+        try:
+            for name in os.listdir(target_dir):
+                if name.startswith("PowerMaster_ASUS_Setup_") and name.endswith(".exe"):
+                    try:
+                        os.unlink(os.path.join(target_dir, name))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    @staticmethod
+    def _open_shared_read_lock(file_path: str):
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes
+            from win32_native import kernel32
+            if kernel32 is None:
+                return None
+            # GENERIC_READ (0x80000000), FILE_SHARE_READ (0x01) — запрет записи и удаления до закрытия
+            h = kernel32.CreateFileW(file_path, 0x80000000, 0x00000001, None, 3, 0x80, None)
+            invalid_h = ctypes.c_void_p(-1).value
+            if h and h != invalid_h:
+                return h
+        except Exception:
+            pass
+        return None
+
     def download_installer(
         self,
         release_info: GitHubReleaseInfo,
@@ -283,9 +387,26 @@ class GitHubPrivateUpdater:
         закрытием файла до атомарной подмены (Windows NT safe) и криптографической проверкой.
         Возвращает (success, file_path_or_error_msg).
         """
-        temp_dir = tempfile.gettempdir()
-        dest_file = os.path.join(temp_dir, f"PowerMaster_ASUS_Setup_v{release_info.version}.exe")
+        GitHubPrivateUpdater.release_locked_handle()
+        target_dir, dir_err = self._get_secure_download_dir()
+        if not target_dir:
+            logger.error(dir_err)
+            return False, dir_err
+
+        self._cleanup_old_installers(target_dir)
+        safe_ver = re.sub(r"[^0-9A-Za-z._-]", "", str(release_info.version or "0.0.0")) or "0.0.0"
+        dest_file = os.path.join(target_dir, f"PowerMaster_ASUS_Setup_v{safe_ver}.exe")
         tmp_path: Optional[str] = None
+
+        # 0. Pre-download Fail-Fast: проверяем наличие и валидность SHA-256 ДО скачивания
+        expected_sha = (release_info.expected_sha256 or "").strip().lower()
+        if not expected_sha or len(expected_sha) != 64 or not all(c in "0123456789abcdef" for c in expected_sha):
+            msg = (
+                "Ошибка безопасности: релиз не содержит обязательной контрольной суммы SHA-256! "
+                "Обновление отклонено (Fail-Closed)."
+            )
+            logger.error(msg)
+            return False, msg
 
         asset_url = f"https://api.github.com/repos/{self.REPO_OWNER}/{self.REPO_NAME}/releases/assets/{release_info.asset_id}"
         headers = {
@@ -303,7 +424,7 @@ class GitHubPrivateUpdater:
             with opener.open(req, timeout=30) as resp:
                 with tempfile.NamedTemporaryFile(
                     mode="wb",
-                    dir=temp_dir,
+                    dir=target_dir,
                     prefix="pm_setup_",
                     suffix=".tmp",
                     delete=False,
@@ -335,26 +456,46 @@ class GitHubPrivateUpdater:
                 return False, f"Ошибка целостности: размер {downloaded_size} не совпадает с {release_info.asset_size}"
 
             actual_sha256 = hasher.hexdigest().lower()
-            if release_info.expected_sha256:
-                if actual_sha256 != release_info.expected_sha256.lower():
-                    try:
-                        os.unlink(tmp_path)
-                    except Exception:
-                        pass
-                    msg = (
-                        f"Ошибка безопасности: контрольная сумма SHA-256 не совпадает! "
-                        f"(ожидалось: {release_info.expected_sha256}, получено: {actual_sha256})"
-                    )
-                    logger.error(msg)
-                    return False, msg
-                logger.info(f"SHA-256 checksum verified successfully: {actual_sha256}")
-            else:
-                logger.warning(
-                    f"Release {release_info.tag_name} does not contain SHA-256 digest in description. "
-                    f"Computed hash: {actual_sha256}"
+            if not expected_sha or actual_sha256 != expected_sha:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+                msg = (
+                    f"Ошибка безопасности: контрольная сумма SHA-256 не совпадает! "
+                    f"(ожидалось: {expected_sha}, получено: {actual_sha256})"
                 )
+                logger.error(msg)
+                return False, msg
+            logger.info(f"SHA-256 checksum verified successfully: {actual_sha256}")
 
             os.replace(tmp_path, dest_file)
+
+            # В non-admin ветке удерживаем FILE_SHARE_READ и перепроверяем SHA-256 от TOCTOU подмены в %TEMP%
+            try:
+                from win32_native import is_admin
+                is_adm = is_admin()
+            except Exception:
+                is_adm = False
+            if not is_adm:
+                lock_h = self._open_shared_read_lock(dest_file)
+                if lock_h is not None:
+                    GitHubPrivateUpdater._active_lock_handle = lock_h
+                recheck = hashlib.sha256()
+                with open(dest_file, "rb") as rf:
+                    while True:
+                        blk = rf.read(65536)
+                        if not blk:
+                            break
+                        recheck.update(blk)
+                if recheck.hexdigest().lower() != expected_sha:
+                    GitHubPrivateUpdater.release_locked_handle()
+                    try:
+                        os.unlink(dest_file)
+                    except Exception:
+                        pass
+                    return False, "Ошибка безопасности: файл инсталлятора был изменён после проверки SHA-256!"
+
             return True, dest_file
         except Exception as e:
             if tmp_path and os.path.exists(tmp_path):
@@ -367,12 +508,13 @@ class GitHubPrivateUpdater:
     @staticmethod
     def execute_inno_setup(installer_path: str, silent: bool = False) -> bool:
         """
-        Запускает инсталлятор Inno Setup через оболочку Windows (ShellExecute / subprocess).
-        Запуск отвязан от текущего процесса (detached), что позволяет установщику работать
-        после завершения текущей программы и перезапустить обновленный PowerMaster_ASUS.
+        Запускает инсталлятор Inno Setup через оболочку Windows (ShellExecuteW).
+        При отказе UAC не выполняет небезопасный Popen fallback.
+        Закрывает удерживаемый дескриптор FILE_SHARE_READ только после ShellExecuteW > 32.
         """
         if not os.path.exists(installer_path):
             logger.error(f"Installer path does not exist: {installer_path}")
+            GitHubPrivateUpdater.release_locked_handle()
             return False
 
         # Очищаем переменные среды PyInstaller, чтобы инсталлятор и перезапущенное
@@ -380,55 +522,36 @@ class GitHubPrivateUpdater:
         for k in list(os.environ.keys()):
             if k.upper().startswith("_PYI_") or k.upper().startswith("_MEI"):
                 del os.environ[k]
-        clean_env = dict(os.environ)
+
+        try:
+            from config import config
+            from i18n import get_lang
+            inno_lang = "english" if get_lang(config) == "en" else "russian"
+        except Exception:
+            inno_lang = "russian"
 
         flags = (
-            "/SILENT /FORCECLOSEAPPLICATIONS /NORESTART /LANG=russian /LOG"
+            f"/SILENT /FORCECLOSEAPPLICATIONS /NORESTART /LANG={inno_lang} /LOG"
             if silent
-            else "/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /NORESTART /LANG=russian"
+            else f"/CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /NORESTART /LANG={inno_lang}"
         )
         logger.info(f"Executing Inno Setup installer: {installer_path} (flags={flags})")
 
-        # 1. Запуск через ShellExecuteW с параметром "open" (без UAC — установка в %LOCALAPPDATA%)
         try:
-            import ctypes
-            from ctypes import wintypes
-            shell32 = getattr(ctypes.windll, "shell32", None)
-            if shell32 and hasattr(shell32, "ShellExecuteW"):
-                ShellExecuteW = shell32.ShellExecuteW
-                ShellExecuteW.restype = wintypes.HINSTANCE
-                ShellExecuteW.argtypes = [
-                    wintypes.HWND,
-                    wintypes.LPCWSTR,
-                    wintypes.LPCWSTR,
-                    wintypes.LPCWSTR,
-                    wintypes.LPCWSTR,
-                    ctypes.c_int,
-                ]
-                ret = ShellExecuteW(None, "open", installer_path, flags, None, 1)
+            from win32_native import shell32
+            if shell32 is not None and hasattr(shell32, "ShellExecuteW"):
+                ret = shell32.ShellExecuteW(None, "open", installer_path, flags, None, 1)
                 ret_val = int(ret) if ret else 0
                 if ret_val > 32:
                     logger.info(f"ShellExecuteW launched installer successfully (ret={ret_val})")
                     return True
                 else:
-                    logger.warning(f"ShellExecuteW returned code {ret_val} (<=32 indicates failure)")
+                    logger.warning(f"ShellExecuteW returned code {ret_val} (<=32 indicates failure or UAC cancel)")
+                    return False
         except Exception as e:
             logger.warning(f"ShellExecuteW failed: {e}")
+        finally:
+            GitHubPrivateUpdater.release_locked_handle()
 
-        # 2. Надежный fallback: запуск через полностью отвязанный subprocess (DETACHED_PROCESS)
-        try:
-            creationflags = 0
-            if sys.platform == "win32":
-                creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-            p = subprocess.Popen(
-                [installer_path] + flags.split(),
-                env=clean_env,
-                creationflags=creationflags,
-                close_fds=True,
-            )
-            logger.info(f"Spawned installer via detached subprocess PID={p.pid}")
-            return True
-        except Exception as e2:
-            logger.error(f"Failed to launch installer via subprocess: {e2}")
-            return False
+        return False
 

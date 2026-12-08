@@ -42,6 +42,26 @@ try:
     kernel32 = ctypes.windll.kernel32
     user32 = ctypes.windll.user32
     ntdll = ctypes.windll.ntdll
+    if kernel32:
+        try:
+            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+            kernel32.LocalFree.restype = wintypes.HLOCAL
+        except Exception:
+            pass
+    if user32:
+        try:
+            user32.SendMessageTimeoutW.argtypes = [
+                ctypes.c_void_p,
+                wintypes.UINT,
+                ctypes.c_size_t,
+                ctypes.c_wchar_p,
+                wintypes.UINT,
+                wintypes.UINT,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+        except Exception:
+            pass
     if ntdll:
         try:
             ntdll.ZwQueryWnfStateData.argtypes = [
@@ -185,41 +205,45 @@ class WindowsEnergySaver:
                 try:
                     active_policy_guid_ptr = ctypes.POINTER(ctypes.c_ubyte)()
                     if powrprof.PowerGetActiveScheme(None, byref(active_policy_guid_ptr)) == 0:
-                        active_scheme = ctypes.cast(active_policy_guid_ptr, ctypes.POINTER(_string_to_guid(GUID_SUB_ENERGYSAVER).__class__))
-                        
-                        sub_guid = _string_to_guid(GUID_SUB_ENERGYSAVER)
-                        es_policy_guid = _string_to_guid(GUID_ESPOLICY)
-                        
-                        r1 = powrprof.PowerWriteACValueIndex(None, active_scheme, byref(sub_guid), byref(es_policy_guid), policy_val)
-                        r2 = powrprof.PowerWriteDCValueIndex(None, active_scheme, byref(sub_guid), byref(es_policy_guid), policy_val)
-                        r3 = powrprof.PowerSetActiveScheme(None, active_scheme)
-                        
-                        kernel32.LocalFree(active_policy_guid_ptr)
-                        
-                        if r1 == 0 and r2 == 0 and r3 == 0:
-                            success = True
-                            if not msg:
-                                msg = "Set via powrprof"
+                        try:
+                            active_scheme = ctypes.cast(active_policy_guid_ptr, ctypes.POINTER(_string_to_guid(GUID_SUB_ENERGYSAVER).__class__))
+                            
+                            sub_guid = _string_to_guid(GUID_SUB_ENERGYSAVER)
+                            es_policy_guid = _string_to_guid(GUID_ESPOLICY)
+                            
+                            r1 = powrprof.PowerWriteACValueIndex(None, active_scheme, byref(sub_guid), byref(es_policy_guid), policy_val)
+                            r2 = powrprof.PowerWriteDCValueIndex(None, active_scheme, byref(sub_guid), byref(es_policy_guid), policy_val)
+                            r3 = powrprof.PowerSetActiveScheme(None, active_scheme)
+                            
+                            if r1 == 0 and r2 == 0 and r3 == 0:
+                                success = True
+                                if not msg:
+                                    msg = "Set via powrprof"
+                        finally:
+                            if active_policy_guid_ptr and kernel32:
+                                kernel32.LocalFree(ctypes.cast(active_policy_guid_ptr, wintypes.HLOCAL))
                 except Exception as e:
                     logger.debug(f"powrprof fail: {e}")
             
             if not success:
                 try:
+                    from win32_native import get_system32_exe
+                    powercfg_exe = get_system32_exe("powercfg.exe")
                     cflags = 0
                     if hasattr(subprocess, 'CREATE_NO_WINDOW'):
                         cflags = subprocess.CREATE_NO_WINDOW
                     
                     threshold_val = 100 if enabled else 0
                     cmds = [
-                        ["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", GUID_SUB_ENERGYSAVER, GUID_ESBATTTHRESHOLD, str(threshold_val)],
-                        ["powercfg", "/setacvalueindex", "SCHEME_CURRENT", GUID_SUB_ENERGYSAVER, GUID_ESBATTTHRESHOLD, str(threshold_val)],
-                        ["powercfg", "/setdcvalueindex", "SCHEME_CURRENT", GUID_SUB_ENERGYSAVER, GUID_ESPOLICY, str(policy_val)],
-                        ["powercfg", "/setacvalueindex", "SCHEME_CURRENT", GUID_SUB_ENERGYSAVER, GUID_ESPOLICY, str(policy_val)],
-                        ["powercfg", "/setactive", "SCHEME_CURRENT"]
+                        [powercfg_exe, "/setdcvalueindex", "SCHEME_CURRENT", GUID_SUB_ENERGYSAVER, GUID_ESBATTTHRESHOLD, str(threshold_val)],
+                        [powercfg_exe, "/setacvalueindex", "SCHEME_CURRENT", GUID_SUB_ENERGYSAVER, GUID_ESBATTTHRESHOLD, str(threshold_val)],
+                        [powercfg_exe, "/setdcvalueindex", "SCHEME_CURRENT", GUID_SUB_ENERGYSAVER, GUID_ESPOLICY, str(policy_val)],
+                        [powercfg_exe, "/setacvalueindex", "SCHEME_CURRENT", GUID_SUB_ENERGYSAVER, GUID_ESPOLICY, str(policy_val)],
+                        [powercfg_exe, "/setactive", "SCHEME_CURRENT"]
                     ]
                     
                     for cmd in cmds:
-                        subprocess.run(cmd, check=True, creationflags=cflags)
+                        subprocess.run(cmd, check=True, timeout=5.0, creationflags=cflags)
                     
                     success = True
                     msg = "Set via powercfg fallback"
@@ -240,9 +264,25 @@ class WindowsEnergySaver:
             if user32:
                 def _broadcast_async():
                     try:
-                        res = wintypes.DWORD()
-                        user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 2, 100, byref(res))
-                        user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "SystemPowerStatus", 2, 100, byref(res))
+                        res = ctypes.c_size_t(0)
+                        user32.SendMessageTimeoutW(
+                            ctypes.c_void_p(0xFFFF),
+                            0x001A,
+                            0,
+                            ctypes.c_wchar_p("Environment"),
+                            2,
+                            100,
+                            byref(res),
+                        )
+                        user32.SendMessageTimeoutW(
+                            ctypes.c_void_p(0xFFFF),
+                            0x001A,
+                            0,
+                            ctypes.c_wchar_p("SystemPowerStatus"),
+                            2,
+                            100,
+                            byref(res),
+                        )
                     except Exception:
                         pass
                 threading.Thread(target=_broadcast_async, daemon=True, name="EnergySaverBroadcast").start()

@@ -104,6 +104,10 @@ class TestDashboard(unittest.TestCase):
         self.patcher_style.start()
 
         DashboardWindow._instance = None
+        from dashboard import GpuTelemetry
+        GpuTelemetry._initialized = False
+        GpuTelemetry._handle = None
+        GpuTelemetry._nvml = None
         self.tmp_cfg_file = tempfile.NamedTemporaryFile("w", delete=False, suffix=".json", encoding="utf-8")
         json.dump({"battery_charge_limit": 80, "ui_scale": 1.0, "ui_theme": "cyber_dark"}, self.tmp_cfg_file)
         self.tmp_cfg_file.close()
@@ -399,6 +403,7 @@ class TestDashboard(unittest.TestCase):
     @patch('threading.Thread')
     def test_prewarm_dashboard(self, mock_thread):
         DashboardWindow._instance = None
+        dashboard._prewarm_thread = None
         mock_t = MagicMock()
         mock_thread.return_value = mock_t
         t = dashboard.prewarm_dashboard(self.tray_app, self.config, self.watcher)
@@ -792,6 +797,7 @@ class TestDashboard(unittest.TestCase):
         win.battery_lbl = MagicMock()
         win._poll_telemetry()
         win.battery_lbl.config.assert_called_with(text="🔌 61% (Лимит: 60% • не заряжается)")
+        win._on_close()
 
         # Case 2: Fallback to asus_battery.get_current_limit when not set in config
         dummy_cfg = MagicMock()
@@ -804,6 +810,7 @@ class TestDashboard(unittest.TestCase):
             win2.battery_lbl = MagicMock()
             win2._poll_telemetry()
             win2.battery_lbl.config.assert_called_with(text="🔌 61% (Лимит: 80%)")
+            win2._on_close()
 
         # Case 3: Complete fallback to --%
         with patch('asus_battery.AsusBatteryController.get_current_limit', return_value=(None, "Not supported")):
@@ -811,242 +818,7 @@ class TestDashboard(unittest.TestCase):
             win3.battery_lbl = MagicMock()
             win3._poll_telemetry()
             win3.battery_lbl.config.assert_called_with(text="🔌 61% (Лимит: --%)")
-
-
-class TestAsusWinIOFanReader(unittest.TestCase):
-    def setUp(self):
-        from dashboard import AsusWinIOFanReader
-        AsusWinIOFanReader.reset_instance()
-
-    def tearDown(self):
-        from dashboard import AsusWinIOFanReader
-        AsusWinIOFanReader.reset_instance()
-
-    @patch('glob.glob')
-    @patch('os.path.isfile')
-    def test_find_dll_path_found(self, mock_isfile, mock_glob):
-        from dashboard import AsusWinIOFanReader
-        mock_glob.side_effect = lambda pat: [r"C:\fake\AsusWinIO64.dll"] if "asussci2" in pat else []
-        mock_isfile.return_value = True
-
-        with patch('os.path.getmtime', return_value=123456):
-            found = AsusWinIOFanReader.find_dll_path()
-            self.assertEqual(found, r"C:\fake\AsusWinIO64.dll")
-
-    @patch('glob.glob')
-    @patch('os.path.isfile')
-    def test_find_dll_path_not_found(self, mock_isfile, mock_glob):
-        from dashboard import AsusWinIOFanReader
-        mock_glob.return_value = []
-        mock_isfile.return_value = False
-
-        found = AsusWinIOFanReader.find_dll_path()
-        self.assertIsNone(found)
-
-    @patch('win32service.OpenSCManager')
-    @patch('win32service.OpenService')
-    @patch('win32service.QueryServiceStatus')
-    @patch('win32service.StartService')
-    @patch('win32service.CloseServiceHandle')
-    def test_ensure_service_running_win32service_stopped_starts(
-        self, mock_close, mock_start, mock_status, mock_open_svc, mock_scm
-    ):
-        from dashboard import AsusWinIOFanReader
-        import win32service
-        mock_status.return_value = (0, win32service.SERVICE_STOPPED)
-
-        reader = AsusWinIOFanReader.__new__(AsusWinIOFanReader)
-        reader._service_attempted = False
-        res = reader._ensure_service_running()
-        self.assertTrue(res)
-        mock_start.assert_called_once()
-
-    @patch('win32service.OpenSCManager')
-    @patch('win32service.OpenService')
-    @patch('win32service.QueryServiceStatus')
-    @patch('win32service.StartService')
-    @patch('win32service.CloseServiceHandle')
-    def test_ensure_service_running_win32service_already_running(
-        self, mock_close, mock_start, mock_status, mock_open_svc, mock_scm
-    ):
-        from dashboard import AsusWinIOFanReader
-        import win32service
-        mock_status.return_value = (0, win32service.SERVICE_RUNNING)
-
-        reader = AsusWinIOFanReader.__new__(AsusWinIOFanReader)
-        reader._service_attempted = False
-        res = reader._ensure_service_running()
-        self.assertTrue(res)
-        mock_start.assert_not_called()
-
-    @patch('win32service.OpenSCManager', side_effect=Exception("Access denied"))
-    @patch('subprocess.run')
-    def test_ensure_service_running_fallback_sc(self, mock_subproc, mock_scm):
-        from dashboard import AsusWinIOFanReader
-        mock_res = MagicMock()
-        mock_res.returncode = 0
-        mock_subproc.return_value = mock_res
-
-        reader = AsusWinIOFanReader.__new__(AsusWinIOFanReader)
-        reader._service_attempted = False
-        res = reader._ensure_service_running()
-        self.assertTrue(res)
-        mock_subproc.assert_called_once()
-        self.assertIn("asussaio", mock_subproc.call_args[0][0])
-
-    @patch('dashboard.AsusWinIOFanReader.find_dll_path', return_value=r"C:\fake\AsusWinIO64.dll")
-    @patch('ctypes.WinDLL')
-    def test_init_winio_success(self, mock_windll, mock_find):
-        from dashboard import AsusWinIOFanReader
-        mock_dll = MagicMock()
-        mock_dll.InitializeWinIo.return_value = True
-        mock_windll.return_value = mock_dll
-
-        with patch.object(AsusWinIOFanReader, '_ensure_service_running', return_value=True):
-            reader = AsusWinIOFanReader()
-            self.assertTrue(reader._initialized)
-            self.assertIs(reader._dll, mock_dll)
-
-    @patch('dashboard.AsusWinIOFanReader.find_dll_path', return_value=r"C:\fake\AsusWinIO64.dll")
-    @patch('ctypes.WinDLL')
-    def test_init_winio_initialize_fails(self, mock_windll, mock_find):
-        from dashboard import AsusWinIOFanReader
-        mock_dll = MagicMock()
-        mock_dll.InitializeWinIo.return_value = False
-        mock_windll.return_value = mock_dll
-
-        with patch.object(AsusWinIOFanReader, '_ensure_service_running', return_value=True):
-            reader = AsusWinIOFanReader()
-            self.assertFalse(reader._initialized)
-            self.assertIsNone(reader._dll)
-
-    @patch('dashboard.AsusWinIOFanReader.find_dll_path', return_value=r"C:\fake\AsusWinIO64.dll")
-    @patch('ctypes.WinDLL', side_effect=OSError("DLL load failed"))
-    def test_init_winio_dll_load_error(self, mock_windll, mock_find):
-        from dashboard import AsusWinIOFanReader
-        with patch.object(AsusWinIOFanReader, '_ensure_service_running', return_value=True):
-            reader = AsusWinIOFanReader()
-            self.assertFalse(reader._initialized)
-            self.assertIsNone(reader._dll)
-
-    def test_get_fan_rpm_success(self):
-        from dashboard import AsusWinIOFanReader
-        reader = AsusWinIOFanReader.__new__(AsusWinIOFanReader)
-        mock_dll = MagicMock()
-        mock_dll.HealthyTable_FanRPM.side_effect = lambda idx: 3300 if idx == 0 else 3100
-        reader._dll = mock_dll
-        reader._initialized = True
-
-        self.assertEqual(reader.get_fan_rpm(0), 3300)
-        self.assertEqual(reader.get_cpu_fan_rpm(), 3300)
-        self.assertEqual(reader.get_fan_rpm(1), 3100)
-        self.assertEqual(reader.get_gpu_fan_rpm(), 3100)
-
-    def test_get_fan_rpm_invalid_and_exceptions(self):
-        from dashboard import AsusWinIOFanReader
-        reader = AsusWinIOFanReader.__new__(AsusWinIOFanReader)
-        mock_dll = MagicMock()
-        reader._dll = mock_dll
-        reader._initialized = True
-
-        # Returns <= 0 (e.g. -1 or 0)
-        mock_dll.HealthyTable_FanRPM.return_value = -1
-        self.assertIsNone(reader.get_fan_rpm(0))
-
-        mock_dll.HealthyTable_FanRPM.return_value = 0
-        self.assertIsNone(reader.get_fan_rpm(0))
-
-        # Raises exception
-        mock_dll.HealthyTable_FanRPM.side_effect = RuntimeError("Access violation")
-        self.assertIsNone(reader.get_fan_rpm(0))
-
-        # Uninitialized
-        reader._initialized = False
-        self.assertIsNone(reader.get_fan_rpm(0))
-
-    def test_close_and_singleton(self):
-        from dashboard import AsusWinIOFanReader
-        mock_dll = MagicMock()
-        mock_dll.InitializeWinIo.return_value = True
-
-        with patch.object(AsusWinIOFanReader, 'find_dll_path', return_value=r"C:\fake\AsusWinIO64.dll"), \
-             patch('ctypes.WinDLL', return_value=mock_dll), \
-             patch.object(AsusWinIOFanReader, '_ensure_service_running', return_value=True):
-            inst1 = AsusWinIOFanReader.get_instance()
-            inst2 = AsusWinIOFanReader.get_instance()
-            self.assertIs(inst1, inst2)
-            self.assertTrue(inst1._initialized)
-
-            inst1.close()
-            mock_dll.ShutdownWinIo.assert_called_once()
-            self.assertFalse(inst1._initialized)
-            self.assertIsNone(AsusWinIOFanReader._instance)
-
-    def test_dynamic_cpu_telemetry_uses_winio_success(self):
-        from dashboard import DynamicCpuTelemetry
-        mock_reader = MagicMock()
-        mock_reader.get_cpu_fan_rpm.return_value = 4200
-
-        telemetry = DynamicCpuTelemetry(fan_reader=mock_reader)
-        with patch('win32com.client.Dispatch') as mock_dispatch:
-            rpm = telemetry.get_fan_rpm()
-            self.assertEqual(rpm, 4200)
-            mock_reader.get_cpu_fan_rpm.assert_called_once()
-            mock_dispatch.assert_not_called()
-
-    @patch('pythoncom.CoInitialize')
-    @patch('win32com.client.Dispatch')
-    def test_dynamic_cpu_telemetry_winio_fallback_to_wmi(self, mock_dispatch, mock_coinit):
-        from dashboard import DynamicCpuTelemetry
-        mock_reader = MagicMock()
-        mock_reader.get_cpu_fan_rpm.return_value = None
-
-        mock_loc = MagicMock()
-        mock_dispatch.return_value = mock_loc
-        mock_wmi = MagicMock()
-        mock_loc.ConnectServer.return_value = mock_wmi
-        mock_asus = MagicMock()
-        mock_asus.DSTS.return_value = 3500
-        mock_wmi.ExecQuery.return_value = [mock_asus]
-
-        telemetry = DynamicCpuTelemetry(fan_reader=mock_reader)
-        rpm = telemetry.get_fan_rpm()
-        self.assertEqual(rpm, 3500)
-        mock_reader.get_cpu_fan_rpm.assert_called_once()
-        mock_asus.DSTS.assert_called_with(0x00110013)
-
-    def test_gpu_telemetry_uses_winio_success(self):
-        from dashboard import GpuTelemetry
-        mock_reader = MagicMock()
-        mock_reader.get_gpu_fan_rpm.return_value = 3800
-
-        gpu = GpuTelemetry(fan_reader=mock_reader)
-        with patch('win32com.client.Dispatch') as mock_dispatch:
-            rpm = gpu.get_fan_rpm()
-            self.assertEqual(rpm, 3800)
-            mock_reader.get_gpu_fan_rpm.assert_called_once()
-            mock_dispatch.assert_not_called()
-
-    @patch('pythoncom.CoInitialize')
-    @patch('win32com.client.Dispatch')
-    def test_gpu_telemetry_winio_fallback_to_wmi(self, mock_dispatch, mock_coinit):
-        from dashboard import GpuTelemetry
-        mock_reader = MagicMock()
-        mock_reader.get_gpu_fan_rpm.return_value = None
-
-        mock_loc = MagicMock()
-        mock_dispatch.return_value = mock_loc
-        mock_wmi = MagicMock()
-        mock_loc.ConnectServer.return_value = mock_wmi
-        mock_asus = MagicMock()
-        mock_asus.DSTS.return_value = 3300
-        mock_wmi.ExecQuery.return_value = [mock_asus]
-
-        gpu = GpuTelemetry(fan_reader=mock_reader)
-        rpm = gpu.get_fan_rpm()
-        self.assertEqual(rpm, 3300)
-        mock_reader.get_gpu_fan_rpm.assert_called_once()
-        mock_asus.DSTS.assert_called_with(0x00110014)
+            win3._on_close()
 
 
 class TestTelemetryRedesign(unittest.TestCase):
@@ -1057,14 +829,17 @@ class TestTelemetryRedesign(unittest.TestCase):
         dashboard.DashboardWindow._instance = None
 
     def test_ivory_colors_in_themes(self):
-        """1. Проверка наличия и корректного цвета слоновой кости во всех темах THEMES."""
+        """1. Проверка наличия и корректного цвета значений телеметрии во всех темах THEMES."""
         from dashboard import THEMES
         expected_ivory_colors = {"#FFF8E7", "#FDF6E2", "#F4EFEA"}
         self.assertTrue(len(THEMES) > 0, "THEMES dictionary should not be empty")
         for theme_name, theme_data in THEMES.items():
             self.assertIn("telemetry_val_fg", theme_data, f"Theme '{theme_name}' missing 'telemetry_val_fg'")
             color = theme_data["telemetry_val_fg"]
-            self.assertIn(color, expected_ivory_colors, f"Theme '{theme_name}' color {color} is not an accepted ivory color")
+            if theme_name == "light":
+                self.assertEqual(color, "#0f172a")
+            else:
+                self.assertIn(color, expected_ivory_colors, f"Theme '{theme_name}' color {color} is not an accepted ivory color")
 
     def test_window_geometry_scales(self):
         """2. Проверка корректности компактной геометрии окон при переключении масштабов."""
