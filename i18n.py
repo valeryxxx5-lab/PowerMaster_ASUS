@@ -102,6 +102,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         'menu_paste': 'Вставить',
         'not_charging': 'не заряжается',
         'notify_battery_limit': 'Лимит заряда батареи установлен: {limit}%',
+        'notify_battery_limit_err': 'Не удалось установить лимит: {err}',
         'notify_change': 'Всплывающие уведомления при смене плана питания',
         'notify_plan_switched': 'План питания переключен: {plan}',
         'power_source_ac': 'Сеть (AC)',
@@ -133,7 +134,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         'toast_menu_scale': 'Размер текста меню: {mode}',
         'toast_notifications_on': 'Всплывающие уведомления включены.',
         'toast_ui_theme': 'Тема оформления: {theme}',
-        'tray_auto_switch': '✓ Авто-переключение планов',
+        'tray_auto_switch': '🔄 Авто-переключение планов',
         'tray_autostart': '🚀 Автозагрузка',
         'tray_battery_limit': '🔋 Лимит заряда батареи',
         'tray_check_updates': '🔍 Проверить обновления...',
@@ -194,7 +195,8 @@ STRINGS: Dict[str, Dict[str, str]] = {
         'update_status_error': 'Ошибка загрузки.',
         'update_status_progress': 'Скачано: {mb_down:.1f} MB из {mb_tot:.1f} MB ({pct:.0f}%)',
         'update_status_running': 'Установщик запущен!\nПриложение закроется и перезапустится автоматически...',
-        'utilization': 'Утилизация:'},
+        'utilization': 'Утилизация:',
+        'vram_label': '🎮 VRAM:'},
     "en": {       'asus_err_title': 'Service Modification Error',
         'asus_op_cancelled': 'Operation cancelled.',
         'asus_op_completed': 'ASUS services operation completed successfully!',
@@ -267,6 +269,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         'menu_paste': 'Paste',
         'not_charging': 'not charging',
         'notify_battery_limit': 'Battery charge limit set: {limit}%',
+        'notify_battery_limit_err': 'Failed to set battery limit: {err}',
         'notify_change': 'Show notifications on power plan switch',
         'notify_plan_switched': 'Power plan switched: {plan}',
         'power_source_ac': 'AC (Online)',
@@ -298,7 +301,7 @@ STRINGS: Dict[str, Dict[str, str]] = {
         'toast_menu_scale': 'Menu text size: {mode}',
         'toast_notifications_on': 'Popup notifications enabled.',
         'toast_ui_theme': 'UI Theme: {theme}',
-        'tray_auto_switch': '✓ Auto-Switch Plans',
+        'tray_auto_switch': '🔄 Auto-Switch Plans',
         'tray_autostart': '🚀 Autostart',
         'tray_battery_limit': '🔋 Battery Charge Limit',
         'tray_check_updates': '🔍 Check for Updates...',
@@ -359,7 +362,8 @@ STRINGS: Dict[str, Dict[str, str]] = {
         'update_status_error': 'Download error.',
         'update_status_progress': 'Downloaded: {mb_down:.1f} MB of {mb_tot:.1f} MB ({pct:.0f}%)',
         'update_status_running': 'Installer launched!\nApp will close and restart automatically...',
-        'utilization': 'Utilization:'}
+        'utilization': 'Utilization:',
+        'vram_label': '🎮 VRAM:'}
 }
 
 

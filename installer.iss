@@ -1,11 +1,11 @@
 [Setup]
 AppId={{5B6A8C2D-A45B-4C0E-921F-9A52B884C0F7}
 AppName=PowerMaster ASUS TUF
-AppVersion=0.2.66
-VersionInfoVersion=0.2.66.0
-VersionInfoTextVersion=0.2.66
-VersionInfoProductVersion=0.2.66.0
-VersionInfoProductTextVersion=0.2.66
+AppVersion=0.2.67
+VersionInfoVersion=0.2.67.0
+VersionInfoTextVersion=0.2.67
+VersionInfoProductVersion=0.2.67.0
+VersionInfoProductTextVersion=0.2.67
 AppPublisher=PowerMaster ASUS
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Установка в защищённый C:\Program Files\PowerMaster_ASUS (закрывает LPE-вектор NT AUTHORITY\SYSTEM)

@@ -182,18 +182,16 @@ class TestDynamicLanguageSwitching(unittest.TestCase):
             # Mock an active dashboard
             mock_dashboard = MagicMock()
             mock_dashboard.root = MagicMock()
-            def mock_after(ms, func):
-                func()
-            mock_dashboard.root.after = MagicMock(side_effect=mock_after)
 
-            with patch("dashboard.DashboardWindow._instance", mock_dashboard):
+            with patch("dashboard.DashboardWindow._instance", mock_dashboard), \
+                 patch("gui_host.GuiHostThread.dispatch", side_effect=lambda fn: (fn(), True)[1]) as mock_dispatch:
                 app._on_settings_saved({"language": "en"})
 
                 # Verify menu was rebuilt, icon updated, and dashboard notified
                 app.build_menu.assert_called_once()
                 self.assertEqual(app._icon.menu, "mocked_menu")
                 app.update_icon.assert_called_once()
-                mock_dashboard.root.after.assert_called_once()
+                mock_dispatch.assert_called_once()
                 mock_dashboard.reload_language.assert_called_once()
 
 

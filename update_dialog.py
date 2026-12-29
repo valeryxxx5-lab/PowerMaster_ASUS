@@ -356,6 +356,8 @@ class UpdateDialog:
         threading.Thread(target=self._download_worker, daemon=True).start()
 
     def _download_worker(self):
+        from gui_host import GuiHostThread
+
         def progress(downloaded, total):
             if total > 0:
                 pct = (downloaded / total) * 100.0
@@ -363,8 +365,7 @@ class UpdateDialog:
                 mb_tot = total / (1024 * 1024)
                 status_text = tr("update_status_progress", cfg_obj=config, mb_down=mb_down, mb_tot=mb_tot, pct=pct)
                 try:
-                    if self.root.winfo_exists():
-                        self.root.after(0, lambda: self._update_progress(pct, status_text))
+                    GuiHostThread.dispatch(lambda p=pct, s=status_text: self._update_progress(p, s))
                 except Exception:
                     pass
 
@@ -372,15 +373,13 @@ class UpdateDialog:
         if ok:
             installer_path = result
             try:
-                if self.root.winfo_exists():
-                    self.root.after(0, lambda: self._on_download_complete(installer_path))
+                GuiHostThread.dispatch(lambda p=installer_path: self._on_download_complete(p))
             except Exception:
                 pass
         else:
             err_msg = result
             try:
-                if self.root.winfo_exists():
-                    self.root.after(0, lambda: self._on_download_error(err_msg))
+                GuiHostThread.dispatch(lambda e=err_msg: self._on_download_error(e))
             except Exception:
                 pass
 
@@ -468,31 +467,27 @@ def show_update_dialog(updater, release_info, on_complete_callback=None):
     """Глобальная функция запуска окна обновления в едином GuiHostThread."""
     if UpdateDialog._instance is not None:
         try:
-            if hasattr(UpdateDialog._instance, "root") and UpdateDialog._instance.root.winfo_exists():
-                root = getattr(tk, "_default_root", None)
-                if root is not None and root.winfo_exists():
-                    root.after(0, UpdateDialog._instance.lift_to_front)
+            from gui_host import GuiHostThread
+
+            def _lift_existing():
+                inst = UpdateDialog._instance
+                if inst is not None and hasattr(inst, "root") and inst.root.winfo_exists():
+                    inst.lift_to_front()
                 else:
-                    UpdateDialog._instance.lift_to_front()
+                    UpdateDialog._instance = None
+
+            if GuiHostThread.dispatch(_lift_existing):
                 return None
+            UpdateDialog._instance = None
         except Exception:
             UpdateDialog._instance = None
 
     try:
         from gui_host import GuiHostThread
-        GuiHostThread.dispatch(lambda: UpdateDialog(updater, release_info, on_complete_callback))
-        return None
+        if GuiHostThread.dispatch(lambda: UpdateDialog(updater, release_info, on_complete_callback)):
+            return None
     except Exception:
         pass
-
-    root = getattr(tk, "_default_root", None)
-    if root is not None:
-        try:
-            if root.winfo_exists():
-                root.after(0, lambda: UpdateDialog(updater, release_info, on_complete_callback))
-                return None
-        except Exception:
-            pass
 
     def _dialog_thread():
         try:

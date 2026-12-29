@@ -1,9 +1,9 @@
-﻿# PowerMaster ASUS TUF ⚡🛡️ (v0.2.61-beta)
+﻿# PowerMaster ASUS TUF ⚡🛡️ (v0.2.67)
 
-[![Version](https://img.shields.io/badge/version-0.2.60--beta-blue.svg)](https://github.com/valeryxxx5-lab/PowerMaster_ASUS/releases/latest)
+[![Version](https://img.shields.io/badge/version-0.2.67-blue.svg)](https://github.com/valeryxxx5-lab/PowerMaster_ASUS/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20(64--bit)-brightgreen.svg)]()
 [![Hardware](https://img.shields.io/badge/hardware-ASUS%20TUF%20%2F%20ROG-orange.svg)]()
-[![Tests](https://img.shields.io/badge/tests-165%2F165%20PASSED%20(100%25)-success.svg)]()
+[![Tests](https://img.shields.io/badge/tests-246%2F246%20PASSED%20(100%25)-success.svg)]()
 [![License](https://img.shields.io/badge/license-MIT-green.svg)]()
 
 > **[🇷🇺 Русский](#-русский-раздел) | [🇬🇧 English](#-english-section)**
@@ -22,6 +22,17 @@
 - Аппаратная защита ресурса аккумулятора с реактивным сторожем (Battery Guard);
 - Автоматическое переключение схем питания для игр и при смене питания сеть/батарея;
 - Прямое управление нативным энергосбережением Windows в один клик.
+
+---
+
+### ✨ Что нового в v0.2.67
+
+- **Телеметрия видеопамяти (VRAM) и фикс загрузки GPU:** в панели управления напротив строки ОЗУ добавлена строка `VRAM: X.X / Y.Y GB (Z%)` через `NVML v2` (без учёта аппаратного резерва драйвера — совпадает с Диспетчером задач Windows), исправлен расчёт загрузки GPU (`_NvmlUtilization`), а индикатор батареи и лимита заряда вынесен в отдельную кликабельную строку ниже.
+- **Устранение крашей `tk86t.dll` (`0xc0000005` / `0xc000041d`):** все межпоточные обращения к Tkinter (`tray_app.py`, `dashboard.py`, `settings_dialog.py`, `update_dialog.py`) переведены на единую потокобезопасную очередь `GuiHostThread.dispatch()`. Добавлены антидребезг 250 мс для ПКМ-меню трея, защита от реентерабельности `tk_popup`, счётчик поколений таймеров закрытия и самовосстановление при `TclError`.
+- **Асинхронное и безопасное меню трея:** блокирующие действия (план питания, лимит батареи, авто-переключение, Energy Saver, темы, иконки, автозапуск) выполняются в фоновом потоке с жёсткой сериализацией через блокировку, а обращения к `pystray` (`icon`, `title`, `menu`) защищены `_icon_lock`.
+- **Защита Deep Idle и D3Cold:** при свёрнутом дашборде (`withdrawn`) опрос NVML и таймер `after(1500)` не запускаются даже при смене языка/настроек; фоновый опрос очереди `GuiHostThread` сбалансирован на 250 мс.
+- **Исправление галочки авто-переключения в трее:** убрана дублирующаяся галочка (`✓ ✓`), состояние и клик по пункту теперь корректно учитывают `manual_override` в обеих локализациях (RU/EN).
+- **Ранний лимит заряда при старте Windows:** нативный хелпер `PowerMaster_BootLimit.exe` (`0.2.67.0`) и защищённое хранение лимита в `HKLM64\SOFTWARE\PowerMaster_ASUS\Battery`.
 
 ---
 
@@ -60,12 +71,12 @@
 
 #### 📊 6. Живой дашборд и адаптивный интерфейс (Dashboard)
 - **Аппаратные датчики реального времени:**
-  - Реальная текущая частота ядер CPU в ГГц/МГц (через счётчики ядра Windows PDH, а не статическая базовая частота);
-  - Нагрузка CPU (%), температура ядер (°C) и обороты кулера CPU (RPM);
-  - Телеметрия видеокарты NVIDIA через NVML: загрузка GPU (%), частота ядра (МГц), температура (°C) и обороты кулера GPU (RPM);
-  - Использование оперативной памяти ОЗУ (ГБ и %);
-  - Текущий текстовый статус профиля охлаждения (Турбо / Сбалансированный / Тихий).
-- **Удобство для зрения и адаптивность:** 4 темы оформления («Кибер-тёмная», «OLED Контраст», «Чистая минималистичная», «Светлая»), масштабирование окна (100% / 125% / 150%) и 3 размера шрифта меню трея («Стандартный», «Крупный», «Большой»).
+  - Реальная текущая частота ядер CPU в ГГц/МГц (через счётчики ядра Windows PDH, а не статическая базовая частота), нагрузка CPU (%) и температура ядер (°C);
+  - Телеметрия видеокарты NVIDIA через `NVML v2`: загрузка GPU (%), частота ядра (МГц), температура (°C) и занятая видеопамять **VRAM** (ГБ и %, без аппаратного резерва драйвера — 1-в-1 с Диспетчером задач Windows);
+  - Использование оперативной памяти ОЗУ (ГБ и %) в одной строке с VRAM;
+  - Выделенная кликабельная строка батареи и лимита заряда (60% / 80% / 100%) под строкой ОЗУ/VRAM;
+  - При сворачивании окна в трей опрос NVML полностью ставится на паузу, чтобы не будить дискретную видеокарту из глубокого сна `D3Cold`.
+- **Удобство для зрения и адаптивность:** 4 темы оформления («Кибер-тёмная», «OLED Контраст», «Чистая минималистичная», «Светлая»), масштабирование окна (100% / 125% / 150%), 3 размера шрифта меню трея («Стандартный», «Крупный», «Большой») и полная локализация RU/EN.
 
 #### 🔕 7. Отключение служб ASUS (в окне «Настройки»)
 - Кнопка в окне **«⚙️ Настройки...»** (вкладка «Система и Язык»), открываемом из системного трея, предназначена для нейтрализации служб ASUS.
@@ -83,33 +94,43 @@
 
 ```text
 PowerMaster_ASUS/
-├── distributiv/            # Готовые пакеты установки и инструкции (папка со ссылками на релизы)
+├── distributiv/            # Готовые пакеты установки и инструкции (ссылки на релизы)
+├── native/
+│   └── PowerMaster_BootLimit.cs # Нативный C#-хелпер раннего применения лимита при старте (SYSTEM)
 ├── main.py                 # Главная точка входа (CLI, Mutex защита, системная маршрутизация)
-├── tray_app.py             # Приложение в системном трее (pystray + контекстное меню Tkinter)
-├── dashboard.py            # Интерактивный киберпанк-дашборд с живой телеметрией
+├── tray_app.py             # Приложение в системном трее (pystray + сериализованное Tk-меню)
+├── dashboard.py            # Интерактивный дашборд с живой телеметрией CPU/GPU/VRAM/RAM
+├── gui_host.py             # Единый потокобезопасный Tkinter GUI-хост (GuiHostThread)
+├── i18n.py                 # Централизованная локализация интерфейса (RU / EN)
+├── win32_native.py         # Изолированные Win32 API-вызовы с защитой от DLL-hijacking
 ├── power_watcher.py        # Координатор триггеров питания (O(1) игры из папок, дисплей, сеть)
 ├── power_plan.py           # WinAPI powrprof.dll обёртка переключения схем электропитания
-├── asus_battery.py         # Аппаратный контроль порога заряда (60/80/100%) через ASUS ACPI WMI
+├── asus_battery.py         # Аппаратный контроль порога заряда (60/80/100%) через ASUS ACPI
 ├── asus_services.py        # Диагностика и безопасная приостановка фоновых служб ASUS
 ├── asus_thermal.py         # Синхронизация профилей вентиляторов (Thermal Policy 0x00120075)
 ├── windows_energy_saver.py # Прямое переключение энергосбережения Windows через Win32 WNF / powrprof
 ├── config.py               # DPAPI шифрование секретов, атомарная запись, авто-миграция и валидация
-├── autostart.py            # Управление автозапуском через реестр HKCU и Windows Task Scheduler
-├── settings_dialog.py      # Графическое окно настроек (папки с играми, службы ASUS, темы, язык)
+├── autostart.py            # Управление автозапуском и PowerMaster_BootLimit (COM Task Scheduler)
+├── settings_dialog.py      # Графическое окно настроек (игры, службы ASUS, темы, масштаб, язык)
 ├── update_dialog.py        # Окно проверки и загрузки обновлений
-├── updater.py              # Безопасный загрузчик релизов с проверкой контрольной суммы SHA-256
+├── updater.py              # Безопасный загрузчик релизов с проверкой SHA-256
 ├── icon_generator.py       # Процедурная генерация иконок для трея (High/Balanced/Saver)
-├── tray_enhancements.py    # Модуль масштабирования и стилизации контекстного меню трея
+├── tray_enhancements.py    # Модуль стилизации контекстного меню трея
 ├── launcher.pyw            # Запуск без консольного окна через pythonw.exe
-├── test_runner.py          # Единая точка запуска тестового сьюта (165 тестов)
-├── test_powermaster.py     # Набор тестов логики FSM, батареи, DPAPI и схем питания
-├── test_dashboard.py       # Набор тестов телеметрии дашборда и тем оформления
-├── test_settings_and_tray.py # Тесты диалога настроек, i18n и интеграции трея
+├── test_runner.py          # Единая точка запуска тестового сьюта (246 тестов)
+├── test_powermaster.py     # Тесты FSM, батареи, DPAPI, схем питания и автозапуска
+├── test_early_boot.py      # Тесты раннего бут-хелпера, COM-задач и регрессий
+├── test_dashboard.py       # Тесты телеметрии (включая NVML v2 VRAM), макета и D3Cold-паузы
+├── test_gate2_stress.py    # Стресс-тесты изоляции, ретраев драйвера и стабильности потоков
+├── test_i18n.py            # Тесты полноты, симметричности и переключения локализации RU/EN
+├── test_settings_and_tray.py # Тесты настроек, трея, сериализации и AST-проверки Tkinter
 ├── test_updater_and_icons.py # Тесты безопасности апдейтера и генерации иконок
-├── PowerMaster.spec        # PyInstaller спецификация автономной сборки .exe
-├── installer.iss           # Inno Setup скрипт компиляции инсталлятора
-├── version_info.txt        # Ресурсный файл версий PE-заголовка (0.2.60.0)
+├── PowerMaster.spec        # PyInstaller спецификация сборок --onedir и --onefile Portable
+├── installer.iss           # Inno Setup скрипт компиляции инсталлятора (Program Files, UAC)
+├── version_info.txt        # Ресурсный файл версий PE-заголовка (0.2.67.0)
 ├── config.example.json     # Эталонный шаблон конфигурационного файла
+├── RELEASE_NOTES_v0.2.67.md # Описание изменений (RU / EN) и SHA-256
+├── SHA256_CHECKSUMS.txt    # Контрольные суммы бинарных артефактов релиза
 ├── build_exe.bat           # Скрипт сборки автономного exe через PyInstaller
 ├── build_installer.bat     # Скрипт сборки Windows-инсталлятора через Inno Setup
 ├── run_powermaster.bat     # Скрипт быстрого запуска в трее
@@ -123,8 +144,8 @@ PowerMaster_ASUS/
 
 #### Вариант А: Готовый инсталлятор (Рекомендуется)
 1. Скачайте **[PowerMaster_ASUS_Setup.exe](https://github.com/valeryxxx5-lab/PowerMaster_ASUS/releases/latest/download/PowerMaster_ASUS_Setup.exe)** со страницы **[Официальных Релизов (Releases)](https://github.com/valeryxxx5-lab/PowerMaster_ASUS/releases/latest)** (или откройте папку [`distributiv/`](distributiv/)).
-2. Запустите файл **`PowerMaster_ASUS_Setup.exe`**.
-3. Установка выполняется в профиль пользователя `%LOCALAPPDATA%\PowerMaster_ASUS` без необходимости прав администратора. Создаётся ярлык в меню «Пуск» и настраивается тихий автозапуск в трей.
+2. Запустите файл **`PowerMaster_ASUS_Setup.exe`** и подтвердите запрос UAC (**«Да»**).
+3. Установка выполняется в защищённый каталог `C:\Program Files\PowerMaster_ASUS` (быстрый формат `--onedir`). Создаётся ярлык в меню «Пуск», мигрируются защищённые параметры лимита батареи в `HKLM64\SOFTWARE\PowerMaster_ASUS\Battery`, регистрируются задачи `PowerMaster_ASUS_Autostart` и `PowerMaster_BootLimit` (`SYSTEM`), а настройки пользователя сохраняются в `%APPDATA%\PowerMaster_ASUS\`.
 
 #### Вариант Б: Портативная версия (Portable)
 1. Скачайте **[PowerMaster_ASUS_Portable.exe](https://github.com/valeryxxx5-lab/PowerMaster_ASUS/releases/latest/download/PowerMaster_ASUS_Portable.exe)** со страницы **[Официальных Релизов (Releases)](https://github.com/valeryxxx5-lab/PowerMaster_ASUS/releases/latest)** (или откройте папку [`distributiv/`](distributiv/)).
@@ -170,6 +191,17 @@ It is a clean, bloat-free replacement for ASUS Armoury Crate designed around a "
 
 ---
 
+### ✨ What's New in v0.2.67
+
+- **Live GPU VRAM Telemetry & Utilization Fix:** Added `VRAM: X.X / Y.Y GB (Z%)` opposite the RAM line via `NVML v2` (excludes hardware/driver reserved VRAM to match Windows Task Manager), fixed the GPU utilization ctypes struct mismatch (`_NvmlUtilization`), and moved battery & charge limit into a dedicated clickable row below RAM/VRAM.
+- **Eliminated `tk86t.dll` Crashes (`0xc0000005` / `0xc000041d`):** Routed all cross-thread Tkinter callbacks across `tray_app.py`, `dashboard.py`, `settings_dialog.py`, and `update_dialog.py` through the single `GuiHostThread.dispatch()` queue. Added 250 ms tray menu debounce, `tk_popup` re-entrancy protection, generation-tracked dismissal timers, and `TclError` self-recovery.
+- **Serialized Async Tray Actions & `pystray` Locking:** Blocking tray menu actions now run off the GUI thread serialized behind `_menu_action_lock`, and `pystray` `icon`/`title`/`menu` mutations are protected by `_icon_lock`.
+- **D3Cold & Deep Idle Protection:** While the Dashboard window is withdrawn to tray, `_poll_telemetry()` and `reload_language()` skip NVML polling and do not re-arm the 1.5 s timer; `GuiHostThread` idle queue polling is tuned to 250 ms.
+- **Tray Auto-Switch Menu Fix:** Removed the duplicate checkmark (`✓ ✓`) and aligned checked/toggle behavior with `manual_override` in both RU and EN locales.
+- **Early-Boot Battery Guard:** Native `PowerMaster_BootLimit.exe` (`0.2.67.0`) enforces your charge limit early during boot using hardened `HKLM64\SOFTWARE\PowerMaster_ASUS\Battery`.
+
+---
+
 ### 🚀 Real Features & Capabilities
 
 #### 🔋 1. Battery Health Guard
@@ -204,12 +236,12 @@ Motherboard fan curves sync automatically with the active power plan via ASUS AC
 
 #### 📊 6. Live Telemetry Dashboard & Accessible UI
 - **Real-Time Hardware Metrics:**
-  - Real-time CPU core frequency in GHz/MHz (via Windows kernel PDH counters);
-  - CPU load (%), core temperature (°C), and CPU fan speed (RPM);
-  - NVIDIA GPU monitoring via NVML: GPU load (%), core clock (MHz), temperature (°C), and GPU fan speed (RPM);
-  - System RAM memory usage (GB & %);
-  - Current cooling status display (textual mode: Turbo / Balanced / Silent).
-- **Built for Readability:** 4 visual themes (Cyber Dark, OLED Contrast, Clean Minimalist, Light), 100% / 125% / 150% UI scaling, and 3 tray menu font sizes (Standard, Large, Huge).
+  - Real-time CPU core frequency in GHz/MHz (via Windows kernel PDH counters), CPU load (%), and core temperature (°C);
+  - NVIDIA GPU monitoring via `NVML v2`: GPU load (%), core clock (MHz), temperature (°C), and **dedicated VRAM usage** (GB & %, excluding hardware-reserved memory to match Windows Task Manager);
+  - System RAM memory usage (GB & %) paired alongside VRAM;
+  - Dedicated clickable Battery & Charge Limit row (60% / 80% / 100%) below RAM/VRAM;
+  - Full NVML pause while minimized to tray to preserve discrete GPU `D3Cold` sleep.
+- **Built for Readability:** 4 visual themes (Cyber Dark, OLED Contrast, Clean Minimalist, Light), 100% / 125% / 150% UI scaling, 3 tray menu font sizes (Standard, Large, Huge), and full RU/EN localization.
 
 #### 🔕 7. One-Click ASUS Services Disabler (in Settings)
 - Located in "⚙️ Settings..." -> "System & Language" tab (opened from the system tray menu).
@@ -227,8 +259,8 @@ Motherboard fan curves sync automatically with the active power plan via ASUS AC
 
 #### Option A: Windows Installer (Recommended)
 1. Download **[PowerMaster_ASUS_Setup.exe](https://github.com/valeryxxx5-lab/PowerMaster_ASUS/releases/latest/download/PowerMaster_ASUS_Setup.exe)** from the **[Official Latest Releases](https://github.com/valeryxxx5-lab/PowerMaster_ASUS/releases/latest)** page (or open the [`distributiv/`](distributiv/) directory).
-2. Launch **`PowerMaster_ASUS_Setup.exe`**.
-3. Installs cleanly into `%LOCALAPPDATA%\PowerMaster_ASUS` without requiring admin rights. Creates a Start Menu shortcut and configures silent tray autostart.
+2. Launch **`PowerMaster_ASUS_Setup.exe`** and confirm the Windows UAC prompt (**Yes**).
+3. Installs cleanly into the protected `C:\Program Files\PowerMaster_ASUS` directory (`--onedir` fast startup), migrates charge-limit settings to `HKLM64\SOFTWARE\PowerMaster_ASUS\Battery`, registers `PowerMaster_ASUS_Autostart` and `PowerMaster_BootLimit` (`SYSTEM`), and keeps user settings in `%APPDATA%\PowerMaster_ASUS\`.
 
 #### Option B: Standalone Portable Executable
 1. Download **[PowerMaster_ASUS_Portable.exe](https://github.com/valeryxxx5-lab/PowerMaster_ASUS/releases/latest/download/PowerMaster_ASUS_Portable.exe)** from the **[Official Latest Releases](https://github.com/valeryxxx5-lab/PowerMaster_ASUS/releases/latest)** page (or open the [`distributiv/`](distributiv/) directory).

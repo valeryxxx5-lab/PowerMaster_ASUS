@@ -13,7 +13,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import ttk
-from typing import Optional, Callable, Any
+from typing import Optional, Callable, Any, Tuple
 from dataclasses import dataclass
 
 from config import (
@@ -299,6 +299,28 @@ class DynamicCpuTelemetry:
             self._counter_perf = None
 
 
+class _NvmlUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class _NvmlMemory(ctypes.Structure):
+    _fields_ = [
+        ("total", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
+class _NvmlMemoryV2(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint),
+        ("total", ctypes.c_ulonglong),
+        ("reserved", ctypes.c_ulonglong),
+        ("free", ctypes.c_ulonglong),
+        ("used", ctypes.c_ulonglong),
+    ]
+
+
 class GpuTelemetry:
     """Queries NVIDIA GPU telemetry via NVML and WMI fallback."""
 
@@ -330,9 +352,7 @@ class GpuTelemetry:
                     handle = ctypes.c_void_p()
                     res_handle = lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(handle))
                     if res_handle == 0:
-                        class nvmlUtilization_t(ctypes.Structure):
-                            _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
-                        lib.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(nvmlUtilization_t)]
+                        lib.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilization)]
                         lib.nvmlDeviceGetUtilizationRates.restype = ctypes.c_int
 
                         lib.nvmlDeviceGetClockInfo.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
@@ -341,12 +361,26 @@ class GpuTelemetry:
                         lib.nvmlDeviceGetTemperature.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_uint)]
                         lib.nvmlDeviceGetTemperature.restype = ctypes.c_int
 
+                        if hasattr(lib, "nvmlDeviceGetMemoryInfo"):
+                            lib.nvmlDeviceGetMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemory)]
+                            lib.nvmlDeviceGetMemoryInfo.restype = ctypes.c_int
+
+                        if hasattr(lib, "nvmlDeviceGetMemoryInfo_v2"):
+                            lib.nvmlDeviceGetMemoryInfo_v2.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlMemoryV2)]
+                            lib.nvmlDeviceGetMemoryInfo_v2.restype = ctypes.c_int
+
                         GpuTelemetry._nvml = lib
                         GpuTelemetry._handle = handle
                         GpuTelemetry._initialized = True
                         self._nvml = lib
                         self._handle = handle
                         self._initialized = True
+                    else:
+                        try:
+                            if hasattr(lib, "nvmlShutdown"):
+                                lib.nvmlShutdown()
+                        except Exception:
+                            pass
             except Exception as e:
                 logger.debug(f"NVML init failed: {e}")
 
@@ -355,9 +389,7 @@ class GpuTelemetry:
             if not self._initialized:
                 return None
             try:
-                class nvmlUtilization_t(ctypes.Structure):
-                    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
-                util = nvmlUtilization_t()
+                util = _NvmlUtilization()
                 res = self._nvml.nvmlDeviceGetUtilizationRates(self._handle, ctypes.byref(util))
                 if res == 0:
                     return int(util.gpu)
@@ -387,6 +419,38 @@ class GpuTelemetry:
                 res = self._nvml.nvmlDeviceGetTemperature(self._handle, self.NVML_TEMPERATURE_GPU, ctypes.byref(temp))
                 if res == 0:
                     return int(temp.value)
+            except Exception:
+                pass
+            return None
+
+    def get_memory_info(self) -> Optional[Tuple[float, float, float]]:
+        with _GLOBAL_TELEMETRY_LOCK:
+            if not self._initialized or self._nvml is None or self._handle is None:
+                return None
+            # Prefer NVML v2: excludes hardware/driver reserved VRAM to match Windows Task Manager.
+            if hasattr(self._nvml, "nvmlDeviceGetMemoryInfo_v2"):
+                try:
+                    mem2 = _NvmlMemoryV2()
+                    mem2.version = ctypes.sizeof(_NvmlMemoryV2) | (2 << 24)
+                    res2 = self._nvml.nvmlDeviceGetMemoryInfo_v2(self._handle, ctypes.byref(mem2))
+                    if res2 == 0 and mem2.total > 0:
+                        used_gb = mem2.used / (1024 ** 3)
+                        total_gb = mem2.total / (1024 ** 3)
+                        pct = (mem2.used / mem2.total) * 100.0
+                        return (used_gb, total_gb, pct)
+                except Exception:
+                    pass
+            # Fallback to NVML v1 for older drivers.
+            try:
+                if not hasattr(self._nvml, "nvmlDeviceGetMemoryInfo"):
+                    return None
+                mem = _NvmlMemory()
+                res = self._nvml.nvmlDeviceGetMemoryInfo(self._handle, ctypes.byref(mem))
+                if res == 0 and mem.total > 0:
+                    used_gb = mem.used / (1024 ** 3)
+                    total_gb = mem.total / (1024 ** 3)
+                    pct = (mem.used / mem.total) * 100.0
+                    return (used_gb, total_gb, pct)
             except Exception:
                 pass
             return None
@@ -617,6 +681,9 @@ class TelemetrySnapshot:
     gpu_pct: Optional[int] = None
     gpu_clock_mhz: Optional[int] = None
     gpu_temp_c: Optional[int] = None
+    vram_used_gb: Optional[float] = None
+    vram_total_gb: Optional[float] = None
+    vram_pct: Optional[float] = None
     ram_used_gb: float = 0.0
     ram_total_gb: float = 0.0
     ram_pct: float = 0.0
@@ -835,6 +902,16 @@ class DashboardWindow:
         self._update_ui_state()
         self._start_telemetry_loop()
 
+    def _is_hidden(self) -> bool:
+        try:
+            if hasattr(self, "root") and self.root is not None and hasattr(self.root, "state"):
+                st = self.root.state()
+                if isinstance(st, str) and st == "withdrawn":
+                    return True
+        except Exception:
+            pass
+        return False
+
     def hide_window(self):
         logger.info("Withdrawing dashboard window to tray (fast cache kept)")
         if hasattr(self, "_telemetry_active_event"):
@@ -989,7 +1066,8 @@ class DashboardWindow:
 
             self._update_ui_state()
             self._update_battery_label()
-            self._poll_telemetry()
+            if not self._is_hidden():
+                self._poll_telemetry()
         except Exception as e:
             logger.error(f"Error reloading dashboard language: {e}")
 
@@ -1057,7 +1135,7 @@ class DashboardWindow:
             except Exception:
                 pass
 
-        for lbl_name in ('cpu_pct_lbl', 'cpu_freq_lbl', 'cpu_temp_lbl', 'cpu_fan_lbl', 'gpu_pct_lbl', 'gpu_freq_lbl', 'gpu_temp_lbl', 'gpu_fan_lbl', 'ram_lbl', 'battery_lbl', 'fan_lbl'):
+        for lbl_name in ('cpu_pct_lbl', 'cpu_freq_lbl', 'cpu_temp_lbl', 'cpu_fan_lbl', 'gpu_pct_lbl', 'gpu_freq_lbl', 'gpu_temp_lbl', 'gpu_fan_lbl', 'ram_lbl', 'vram_lbl', 'battery_lbl', 'fan_lbl'):
             lbl = getattr(self, lbl_name, None)
             if lbl:
                 try:
@@ -1302,24 +1380,32 @@ class DashboardWindow:
         self.gpu_temp_lbl = ttk.Label(col_right, text="-- °C", style="CardVal.TLabel")
         self.gpu_temp_lbl.grid(row=3, column=1, sticky=tk.E, pady=3, padx=4)
 
-        # Bottom Resource Row (RAM & Battery / Power status)
+        # Bottom Resource Row 1: RAM (left) & VRAM (right)
         bottom_row = ttk.Frame(tel_inner, style="SubCard.TFrame", padding=6)
         bottom_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         bottom_row.columnconfigure(0, weight=1)
         bottom_row.columnconfigure(1, weight=1)
 
-        self.ram_lbl = ttk.Label(bottom_row, text="📊 ОЗУ: -- / -- GB (--%)", style="CardVal.TLabel")
+        self.ram_lbl = ttk.Label(bottom_row, text=f"{tr('ram_label', cfg_obj=self.config)} -- / -- GB (--%)", style="CardVal.TLabel")
         self.ram_lbl.grid(row=0, column=0, sticky=tk.W, padx=6, pady=2)
 
-        self.battery_lbl = ttk.Label(bottom_row, text="🔋 Батарея: -- % (Лимит: --)", style="CardVal.TLabel", cursor="hand2")
-        self.battery_lbl.grid(row=0, column=1, sticky=tk.E, padx=6, pady=2)
+        self.vram_lbl = ttk.Label(bottom_row, text=f"{tr('vram_label', cfg_obj=self.config)} -- / -- GB (--%)", style="CardVal.TLabel")
+        self.vram_lbl.grid(row=0, column=1, sticky=tk.E, padx=6, pady=2)
+
+        # Bottom Resource Row 2: Battery & Charge Limit (full-width row below RAM/VRAM)
+        battery_row = ttk.Frame(tel_inner, style="SubCard.TFrame", padding=6)
+        battery_row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        battery_row.columnconfigure(0, weight=1)
+
+        self.battery_lbl = ttk.Label(battery_row, text=f"🔋 --% ({tr('limit_label', cfg_obj=self.config)} --)", style="CardVal.TLabel", cursor="hand2")
+        self.battery_lbl.grid(row=0, column=0, sticky=tk.W, padx=6, pady=2)
         if hasattr(self.battery_lbl, "bind"):
             try:
                 self.battery_lbl.bind("<Button-1>", self._on_battery_lbl_click)
             except Exception:
                 pass
 
-        self.fan_lbl = ttk.Label(bottom_row, text=f"{tr('lbl_profile_prefix', cfg_obj=self.config)} --", style="CardStatic.TLabel")
+        self.fan_lbl = ttk.Label(battery_row, text=f"{tr('lbl_profile_prefix', cfg_obj=self.config)} --", style="CardStatic.TLabel")
 
     def _on_battery_lbl_click(self, event):
         prev_menu = getattr(self, "_battery_popup_menu", None)
@@ -1661,6 +1747,9 @@ class DashboardWindow:
             gpu_pct = None
             gpu_mhz = None
             gpu_temp = None
+            vram_used_gb = None
+            vram_total_gb = None
+            vram_pct = None
             if getattr(self, "gpu_telemetry", None):
                 try:
                     gpu_pct = self.gpu_telemetry.get_utilization_pct()
@@ -1672,6 +1761,18 @@ class DashboardWindow:
                     pass
                 try:
                     gpu_temp = self.gpu_telemetry.get_temperature_c()
+                except Exception:
+                    pass
+                try:
+                    mem_info = self.gpu_telemetry.get_memory_info()
+                    if (
+                        isinstance(mem_info, (tuple, list))
+                        and len(mem_info) >= 3
+                        and all(isinstance(v, (int, float)) for v in mem_info[:3])
+                    ):
+                        vram_used_gb = float(mem_info[0])
+                        vram_total_gb = float(mem_info[1])
+                        vram_pct = float(mem_info[2])
                 except Exception:
                     pass
 
@@ -1717,6 +1818,9 @@ class DashboardWindow:
                 gpu_pct=gpu_pct,
                 gpu_clock_mhz=gpu_mhz,
                 gpu_temp_c=gpu_temp,
+                vram_used_gb=vram_used_gb,
+                vram_total_gb=vram_total_gb,
+                vram_pct=vram_pct,
                 ram_used_gb=ram_used_gb,
                 ram_total_gb=ram_total_gb,
                 ram_pct=ram_pct,
@@ -1744,6 +1848,14 @@ class DashboardWindow:
         self._poll_telemetry()
 
     def _poll_telemetry(self, from_timer: bool = False):
+        if self._is_hidden():
+            if getattr(self, "telemetry_timer", None):
+                try:
+                    self.root.after_cancel(self.telemetry_timer)
+                except Exception:
+                    pass
+                self.telemetry_timer = None
+            return
         self._update_ui_state()
         try:
             worker = getattr(self, "_telemetry_worker", None)
@@ -1779,6 +1891,15 @@ class DashboardWindow:
                     self.ram_lbl.config(text=f"{ram_prefix} {snapshot.ram_used_gb:.1f} / {snapshot.ram_total_gb:.1f} GB ({snapshot.ram_pct:.0f}%)")
                 else:
                     self.ram_lbl.config(text=f"{ram_prefix} -- / -- GB (--%)")
+
+            # VRAM metrics
+            if hasattr(self, 'vram_lbl') and self.vram_lbl:
+                vram_prefix = tr("vram_label", cfg_obj=self.config)
+                if snapshot.vram_total_gb is not None and snapshot.vram_total_gb > 0 and snapshot.vram_used_gb is not None:
+                    vram_pct = snapshot.vram_pct if snapshot.vram_pct is not None else (snapshot.vram_used_gb / snapshot.vram_total_gb * 100.0)
+                    self.vram_lbl.config(text=f"{vram_prefix} {snapshot.vram_used_gb:.1f} / {snapshot.vram_total_gb:.1f} GB ({vram_pct:.0f}%)")
+                else:
+                    self.vram_lbl.config(text=f"{vram_prefix} -- / -- GB (--%)")
 
             # Battery info from snapshot
             limit = snapshot.battery_limit
@@ -1843,8 +1964,11 @@ def show_dashboard_window(tray_app=None, config_obj=None, watcher=None, on_close
 
     if DashboardWindow._instance is not None and getattr(DashboardWindow._instance, "root", None) is not None:
         try:
-            DashboardWindow._instance.root.after(0, DashboardWindow._instance.lift_to_front)
-            return DashboardWindow._instance
+            from gui_host import GuiHostThread
+            if GuiHostThread.dispatch(DashboardWindow._instance.lift_to_front):
+                return DashboardWindow._instance
+            logger.error("GuiHostThread.dispatch failed for lift_to_front")
+            DashboardWindow._instance = None
         except Exception as e:
             logger.error(f"Failed to lift existing dashboard: {e}")
             DashboardWindow._instance = None
@@ -1879,7 +2003,8 @@ def close_dashboard_permanently():
     inst = DashboardWindow._instance
     if inst is not None:
         try:
-            inst.root.after(0, inst._on_close)
+            from gui_host import GuiHostThread
+            GuiHostThread.dispatch(inst._on_close)
         except Exception:
             pass
 

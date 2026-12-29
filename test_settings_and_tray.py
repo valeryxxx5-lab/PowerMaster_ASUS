@@ -200,17 +200,19 @@ class TestSettingsAndTrayTZ28(unittest.TestCase):
         mock_root.winfo_exists.return_value = True
         mock_root._gui_thread_id = 99999999
 
-        with patch('tkinter._default_root', mock_root):
-            # При вызове из другого потока диспетчеризуется через root.after без падения
+        with patch('tkinter._default_root', mock_root), \
+             patch('gui_host.GuiHostThread.dispatch', return_value=True) as mock_dispatch:
+            # При вызове из другого потока диспетчеризуется через GuiHostThread.dispatch без падения
             res = open_settings_window(cfg)
             self.assertIsNone(res)
-            mock_root.after.assert_called_once()
+            mock_dispatch.assert_called_once()
 
         mock_inst = MagicMock()
-        with patch.object(SettingsWindow, '_instance', mock_inst):
+        with patch.object(SettingsWindow, '_instance', mock_inst), \
+             patch('gui_host.GuiHostThread.dispatch', return_value=True) as mock_dispatch:
             res2 = open_settings_window(cfg)
             self.assertEqual(res2, mock_inst)
-            mock_inst.root.after.assert_called_with(0, mock_inst.lift_to_front)
+            mock_dispatch.assert_called_once_with(mock_inst.lift_to_front)
 
     def test_9_restart_as_admin_frozen(self):
         """
@@ -264,7 +266,7 @@ class TestSettingsAndTrayTZ28(unittest.TestCase):
     def test_11_tray_menu_scalable_hook_and_dismiss(self):
         """
         Тест 11: Проверка механизма масштабируемого меню трея:
-        - _show_tk_tray_menu вызывает after_idle;
+        - _show_tk_tray_menu планирует показ меню через GuiHostThread.dispatch;
         - _dismiss_tk_tray_menu корректно закрывает меню и скрывает якорное окно;
         - перехватчик WM_NOTIFY реагирует на WM_RBUTTONUP (517) при режиме 'large'.
         """
@@ -287,10 +289,11 @@ class TestSettingsAndTrayTZ28(unittest.TestCase):
         mock_root = MagicMock()
         mock_inst.root = mock_root
 
-        with patch("dashboard.DashboardWindow._instance", mock_inst):
+        with patch("dashboard.DashboardWindow._instance", mock_inst), \
+             patch("gui_host.GuiHostThread.dispatch", return_value=True) as mock_dispatch:
             res = tray._show_tk_tray_menu()
             self.assertTrue(res)
-            mock_root.after_idle.assert_called_once()
+            mock_dispatch.assert_called_once()
 
     def test_12_tray_initial_startup_alignment_rocket_icon(self):
         from tray_app import PowerMasterTrayApp, IconGenerator
@@ -418,6 +421,176 @@ class TestSettingsAndTrayTZ28(unittest.TestCase):
             self.assertTrue(config.is_portable_mode(portable_dir))
             appdata_dir = config.get_app_data_dir()
             self.assertEqual(appdata_dir, portable_dir)
+
+    def test_18_tray_auto_switch_no_embedded_checkmark(self):
+        """Проверка, что в строках локализации tray_auto_switch нет вшитой галочки '✓'."""
+        from i18n import tr
+        for lang in ("ru", "en"):
+            text = tr("tray_auto_switch", lang=lang)
+            self.assertNotIn("✓", text, f"Embedded checkmark found in {lang}: {text}")
+
+    def test_19_tray_is_auto_switching_checked_states(self):
+        """Авто-переключение отмечено только при auto_switching_enabled=True и отсутствии manual override."""
+        import tray_app
+        from tray_app import PowerMasterTrayApp
+        tray = PowerMasterTrayApp.__new__(PowerMasterTrayApp)
+        tray._watcher = MagicMock()
+
+        mock_cfg = MagicMock()
+        with patch.object(tray_app, "config", mock_cfg):
+            # 1. Включено и нет ручного переопределения -> True
+            mock_cfg.auto_switching_enabled = True
+            mock_cfg.manual_override_guid = None
+            tray._watcher.has_manual_override = False
+            self.assertTrue(tray._is_auto_switching_checked())
+
+            # 2. Выключено -> False
+            mock_cfg.auto_switching_enabled = False
+            mock_cfg.manual_override_guid = None
+            tray._watcher.has_manual_override = False
+            self.assertFalse(tray._is_auto_switching_checked())
+
+            # 3. Включено, но активен has_manual_override в watcher -> False
+            mock_cfg.auto_switching_enabled = True
+            mock_cfg.manual_override_guid = None
+            tray._watcher.has_manual_override = True
+            self.assertFalse(tray._is_auto_switching_checked())
+
+            # 4. Включено, но задан manual_override_guid в config -> False
+            mock_cfg.auto_switching_enabled = True
+            mock_cfg.manual_override_guid = "{11111111-1111-1111-1111-111111111111}"
+            tray._watcher.has_manual_override = False
+            self.assertFalse(tray._is_auto_switching_checked())
+
+    def test_20_tray_toggle_auto_switching_resumes_from_manual_override(self):
+        """Клик по Авто-переключению в режиме ручного выбора снимает override и оставляет auto_switching_enabled=True."""
+        import tray_app
+        from tray_app import PowerMasterTrayApp
+        tray = PowerMasterTrayApp.__new__(PowerMasterTrayApp)
+        tray._watcher = MagicMock()
+        tray._watcher.has_manual_override = True
+        tray._icon = None
+        tray.update_icon = MagicMock()
+
+        mock_cfg = MagicMock()
+        mock_cfg.auto_switching_enabled = True
+        mock_cfg.manual_override_guid = "{11111111-1111-1111-1111-111111111111}"
+        mock_cfg.notify_on_plan_change = False
+
+        with patch.object(tray_app, "config", mock_cfg):
+            tray._toggle_auto_switching()
+            tray._watcher.clear_manual_override.assert_called_once()
+            self.assertTrue(mock_cfg.auto_switching_enabled)
+            self.assertIsNone(mock_cfg.manual_override_guid)
+            tray.update_icon.assert_called_once()
+
+    def test_21_tray_show_tk_menu_debounce_blocks_rapid_reentry(self):
+        """Два быстрых вызова _show_tk_tray_menu (< 0.25s) диспетчеризуют показ только один раз."""
+        from tray_app import PowerMasterTrayApp
+        tray = PowerMasterTrayApp.__new__(PowerMasterTrayApp)
+        mock_inst = MagicMock()
+        mock_inst.root = MagicMock()
+
+        with patch("dashboard.DashboardWindow._instance", mock_inst), \
+             patch("gui_host.GuiHostThread.dispatch", return_value=True) as mock_dispatch, \
+             patch("tray_app.time.monotonic", side_effect=[100.0, 100.10]):
+            self.assertTrue(tray._show_tk_tray_menu())
+            self.assertTrue(tray._show_tk_tray_menu())
+            mock_dispatch.assert_called_once()
+
+    def test_22_tray_dismiss_ignores_stale_generation(self):
+        """Устаревший таймер _dismiss_tk_tray_menu(expected_gen=1) не закрывает новое меню поколения 2."""
+        from tray_app import PowerMasterTrayApp
+        tray = PowerMasterTrayApp.__new__(PowerMasterTrayApp)
+        mock_menu = MagicMock()
+        mock_anchor = MagicMock()
+        tray._active_tk_menu = mock_menu
+        tray._tk_menu_anchor = mock_anchor
+        tray._tk_menu_gen = 2
+
+        tray._dismiss_tk_tray_menu(expected_gen=1)
+        self.assertIs(tray._active_tk_menu, mock_menu)
+        mock_menu.unpost.assert_not_called()
+        mock_menu.destroy.assert_not_called()
+
+        tray._dismiss_tk_tray_menu(expected_gen=2)
+        self.assertIsNone(tray._active_tk_menu)
+        mock_menu.unpost.assert_called_once()
+        mock_menu.destroy.assert_called_once()
+        mock_anchor.withdraw.assert_called_once()
+
+    def test_23_tray_popup_guards_reentrant_tk_popup(self):
+        """При активном модальном tk_popup (_tk_menu_in_popup=True) повторный _popup_tk_menu_on_gui сразу выходит."""
+        from tray_app import PowerMasterTrayApp
+        tray = PowerMasterTrayApp.__new__(PowerMasterTrayApp)
+        tray._tk_menu_in_popup = True
+        mock_root = MagicMock()
+
+        res = tray._popup_tk_menu_on_gui(mock_root, 10, 20)
+        self.assertIsNone(res)
+
+    def test_24_tray_run_menu_action_async_executes_off_gui_thread(self):
+        """_run_menu_action_async запускает коллбэк в отдельном фоновом потоке, не блокируя GUI."""
+        import threading
+        from tray_app import PowerMasterTrayApp
+        tray = PowerMasterTrayApp.__new__(PowerMasterTrayApp)
+        caller_tid = threading.get_ident()
+        worker_tids = []
+        done = threading.Event()
+
+        def _cb():
+            worker_tids.append(threading.get_ident())
+            done.set()
+
+        t = tray._run_menu_action_async(_cb)
+        self.assertTrue(done.wait(timeout=2.0))
+        t.join(timeout=2.0)
+        self.assertEqual(len(worker_tids), 1)
+        self.assertNotEqual(worker_tids[0], caller_tid)
+
+    def test_25_tray_run_menu_action_async_serializes_concurrent_toggles(self):
+        """Два параллельных _run_menu_action_async строго сериализуются (без потери переключения)."""
+        import time
+        from tray_app import PowerMasterTrayApp
+        tray = PowerMasterTrayApp.__new__(PowerMasterTrayApp)
+        state = [0]
+
+        def _toggle():
+            curr = state[0]
+            time.sleep(0.05)
+            state[0] = 1 - curr
+
+        t1 = tray._run_menu_action_async(_toggle)
+        t2 = tray._run_menu_action_async(_toggle)
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        self.assertEqual(state[0], 0)
+
+    def test_26_no_direct_root_after_from_background_workers(self):
+        """AST-проверка: фоновые воркеры и точки входа не вызывают .after/.after_idle напрямую."""
+        import ast
+        from pathlib import Path
+
+        base = Path(__file__).resolve().parent
+        targets = [
+            ("update_dialog.py", "_download_worker"),
+            ("settings_dialog.py", "_toggle_asus_services"),
+            ("settings_dialog.py", "_check_updates_now"),
+            ("settings_dialog.py", "open_settings_window"),
+            ("tray_app.py", "_show_tk_tray_menu"),
+        ]
+        violations = []
+        for filename, func_name in targets:
+            tree = ast.parse((base / filename).read_text(encoding="utf-8"), filename=filename)
+            found = False
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == func_name:
+                    found = True
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Attribute) and sub.attr in ("after", "after_idle"):
+                            violations.append(f"{filename}:{sub.lineno} ({func_name}) -> .{sub.attr}")
+            self.assertTrue(found, f"Function {func_name} not found in {filename}")
+        self.assertEqual(violations, [], f"Direct after/after_idle calls found: {violations}")
 
 if __name__ == "__main__":
     unittest.main()

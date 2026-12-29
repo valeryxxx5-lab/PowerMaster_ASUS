@@ -61,6 +61,14 @@ try:
                 _prewarm_thread.join(timeout=0.5)
         except Exception:
             pass
+        try:
+            from gui_host import GuiHostThread
+            t = getattr(GuiHostThread, "_thread", None)
+            if t is not None and t.is_alive():
+                GuiHostThread.shutdown()
+                t.join(timeout=1.0)
+        except Exception:
+            pass
 except ImportError:
     pass
 

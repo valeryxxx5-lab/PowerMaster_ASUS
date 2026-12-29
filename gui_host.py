@@ -2,7 +2,7 @@
 PowerMaster_ASUS - Unified Tkinter GUI Host Thread
 Provides a single hidden tk.Tk() root and queue.Queue dispatcher for all GUI windows
 (Dashboard, Settings, UpdateDialog, Tk tray menu) as tk.Toplevel children.
-Uses adaptive queue polling (75 ms active / 600 ms idle in tray) to preserve Deep Idle.
+Uses adaptive queue polling (75 ms active / 250 ms idle in tray) to preserve Deep Idle.
 """
 
 from __future__ import annotations
@@ -107,7 +107,7 @@ class GuiHostThread:
                     except Exception as e:
                         logger.error(f"GuiHostThread task error: {e}")
 
-                interval = 75 if cls._has_open_ui() else 600
+                interval = 75 if cls._has_open_ui() else 250
                 try:
                     root.after(interval, _drain_queue)
                 except Exception:

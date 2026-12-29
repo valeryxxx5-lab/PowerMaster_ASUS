@@ -169,7 +169,7 @@ class TestAutoHealAndCLIFlags(unittest.TestCase):
     """Tests CLI flags and auto-heal integration for both tasks."""
 
     def test_version_bump(self):
-        self.assertEqual(APP_VERSION, "0.2.66")
+        self.assertEqual(APP_VERSION, "0.2.67")
 
     def test_register_task_com_uses_none_credentials_for_system(self):
         mock_folder = MagicMock()

@@ -451,9 +451,18 @@ class SettingsWindow:
                             elif action == "enable" and st.get("running_count", 0) > 0:
                                 break
 
-                    self.root.after(0, lambda: self._on_toggle_completed(ok, msg, action))
+                    from gui_host import GuiHostThread
+                    GuiHostThread.dispatch(
+                        lambda _ok=ok, _msg=msg, _act=action: self._on_toggle_completed(_ok, _msg, _act)
+                        if (hasattr(self, "root") and self.root and self.root.winfo_exists()) else None
+                    )
                 except Exception as ex:
-                    self.root.after(0, lambda: self._on_toggle_completed(False, str(ex), action))
+                    err_str = str(ex)
+                    from gui_host import GuiHostThread
+                    GuiHostThread.dispatch(
+                        lambda _err=err_str, _act=action: self._on_toggle_completed(False, _err, _act)
+                        if (hasattr(self, "root") and self.root and self.root.winfo_exists()) else None
+                    )
 
             threading.Thread(target=_worker, daemon=True).start()
         except Exception as e:
@@ -503,12 +512,20 @@ class SettingsWindow:
         from update_dialog import show_update_dialog
 
         def _worker():
+            from gui_host import GuiHostThread
             updater = GitHubPrivateUpdater(current_version=APP_VERSION, token=token)
             has_update, rel_info, msg = updater.check_for_updates()
             if has_update and rel_info:
-                self.root.after(0, lambda: show_update_dialog(updater, rel_info, on_complete_callback=self.on_quit_callback))
+                GuiHostThread.dispatch(
+                    lambda u=updater, r=rel_info: show_update_dialog(u, r, on_complete_callback=self.on_quit_callback)
+                    if (hasattr(self, "root") and self.root and self.root.winfo_exists()) else None
+                )
             else:
-                self.root.after(0, lambda: messagebox.showinfo("PowerMaster", msg or self.t.get("latest_version_installed", "У вас установлена последняя версия!"), parent=self.root))
+                text_msg = msg or self.t.get("latest_version_installed", "У вас установлена последняя версия!")
+                GuiHostThread.dispatch(
+                    lambda m=text_msg: messagebox.showinfo("PowerMaster", m, parent=self.root)
+                    if (hasattr(self, "root") and self.root and self.root.winfo_exists()) else None
+                )
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -602,10 +619,14 @@ def open_settings_window(config_obj, on_save_callback=None, on_quit_callback=Non
     создает окно в том же Tkinter-потоке через root.after, избегая 'Calling Tcl from different apartment'.
     Если Tkinter root отсутствует, запускает собственный поток Tkinter mainloop.
     """
+    from gui_host import GuiHostThread
+
     if SettingsWindow._instance is not None:
+        inst = SettingsWindow._instance
         try:
-            SettingsWindow._instance.root.after(0, SettingsWindow._instance.lift_to_front)
-            return SettingsWindow._instance
+            if GuiHostThread.dispatch(inst.lift_to_front):
+                return inst
+            SettingsWindow._instance = None
         except Exception:
             SettingsWindow._instance = None
 
@@ -614,17 +635,17 @@ def open_settings_window(config_obj, on_save_callback=None, on_quit_callback=Non
         try:
             if root.winfo_exists():
                 gui_thread_id = getattr(root, "_gui_thread_id", None)
-                if (gui_thread_id is not None and threading.get_ident() == gui_thread_id) or threading.current_thread().name in ("PowerMasterDashboardGUI", "PowerMasterGuiHost"):
+                if (
+                    GuiHostThread.is_gui_thread()
+                    or (gui_thread_id is not None and threading.get_ident() == gui_thread_id)
+                    or threading.current_thread().name in ("PowerMasterDashboardGUI", "PowerMasterGuiHost")
+                ):
                     win = SettingsWindow(config_obj, on_save_callback, on_quit_callback)
                     return win
-                else:
-                    root.after(0, lambda: SettingsWindow(config_obj, on_save_callback, on_quit_callback))
-                    return None
         except Exception as e:
             logger.debug(f"Error checking active Tk root: {e}")
 
     try:
-        from gui_host import GuiHostThread
         GuiHostThread.dispatch(lambda: SettingsWindow(config_obj, on_save_callback, on_quit_callback))
         return None
     except Exception:

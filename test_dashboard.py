@@ -152,9 +152,10 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual(DashboardWindow._instance, win1)
 
         # Test show_dashboard_window returns existing instance
-        result = show_dashboard_window(self.tray_app, self.config, self.watcher)
-        self.assertEqual(result, win1)
-        win1.root.after.assert_called_with(0, win1.lift_to_front)
+        with patch('gui_host.GuiHostThread.dispatch', return_value=True) as mock_dispatch:
+            result = show_dashboard_window(self.tray_app, self.config, self.watcher)
+            self.assertEqual(result, win1)
+            mock_dispatch.assert_called_once_with(win1.lift_to_front)
 
     @patch('psutil.cpu_percent', return_value=45.6)
     @patch('psutil.cpu_freq')
@@ -820,6 +821,108 @@ class TestDashboard(unittest.TestCase):
             win3.battery_lbl.config.assert_called_with(text="🔌 61% (Лимит: --%)")
             win3._on_close()
 
+    def test_gpu_telemetry_memory_info_and_util_nvml(self):
+        """Проверяет NVML v2 (без reserved), fallback на v1 и get_utilization_pct() с общими ctypes-структурами."""
+        import ctypes
+        from dashboard import GpuTelemetry, _NvmlMemory, _NvmlMemoryV2, _NvmlUtilization
+
+        orig_init = GpuTelemetry._initialized
+        orig_nvml = GpuTelemetry._nvml
+        orig_handle = GpuTelemetry._handle
+        try:
+            mock_nvml = MagicMock()
+
+            def fake_mem_info_v2(handle, ref):
+                mem2 = ref._obj
+                self.assertIsInstance(mem2, _NvmlMemoryV2)
+                self.assertEqual(mem2.version, ctypes.sizeof(_NvmlMemoryV2) | (2 << 24))
+                mem2.total = 6 * (1024 ** 3)
+                mem2.reserved = 178 * (1024 ** 2)
+                mem2.used = int(0.2 * (1024 ** 3))
+                mem2.free = mem2.total - mem2.reserved - mem2.used
+                return 0
+
+            def fake_mem_info(handle, ref):
+                mem = ref._obj
+                self.assertIsInstance(mem, _NvmlMemory)
+                mem.total = 6 * (1024 ** 3)
+                mem.used = int(1.5 * (1024 ** 3))
+                mem.free = mem.total - mem.used
+                return 0
+
+            def fake_util_rates(handle, ref):
+                util = ref._obj
+                self.assertIsInstance(util, _NvmlUtilization)
+                util.gpu = 37
+                util.memory = 12
+                return 0
+
+            mock_nvml.nvmlDeviceGetMemoryInfo_v2.side_effect = fake_mem_info_v2
+            mock_nvml.nvmlDeviceGetMemoryInfo.side_effect = fake_mem_info
+            mock_nvml.nvmlDeviceGetUtilizationRates.side_effect = fake_util_rates
+
+            gpu = GpuTelemetry.__new__(GpuTelemetry)
+            gpu._initialized = True
+            gpu._handle = MagicMock()
+            gpu._nvml = mock_nvml
+
+            # Primary path: NVML v2 excludes hardware-reserved VRAM.
+            mem_res = gpu.get_memory_info()
+            self.assertIsNotNone(mem_res)
+            self.assertAlmostEqual(mem_res[0], 0.2, places=2)
+            self.assertAlmostEqual(mem_res[1], 6.0, places=2)
+            self.assertAlmostEqual(mem_res[2], (0.2 / 6.0) * 100.0, places=1)
+            mock_nvml.nvmlDeviceGetMemoryInfo.assert_not_called()
+            self.assertEqual(gpu.get_utilization_pct(), 37)
+
+            # Fallback path: NVML v2 returns non-zero -> falls back to NVML v1.
+            mock_nvml.nvmlDeviceGetMemoryInfo_v2.side_effect = lambda h, ref: 2
+            mem_res_v1 = gpu.get_memory_info()
+            self.assertIsNotNone(mem_res_v1)
+            self.assertAlmostEqual(mem_res_v1[0], 1.5, places=2)
+            self.assertAlmostEqual(mem_res_v1[1], 6.0, places=2)
+            self.assertAlmostEqual(mem_res_v1[2], 25.0, places=1)
+            mock_nvml.nvmlDeviceGetMemoryInfo.assert_called_once()
+
+            def fake_mem_zero(handle, ref):
+                ref._obj.total = 0
+                ref._obj.used = 0
+                ref._obj.free = 0
+                return 0
+
+            mock_nvml.nvmlDeviceGetMemoryInfo.side_effect = fake_mem_zero
+            self.assertIsNone(gpu.get_memory_info())
+        finally:
+            GpuTelemetry._initialized = orig_init
+            GpuTelemetry._nvml = orig_nvml
+            GpuTelemetry._handle = orig_handle
+
+    def test_vram_fallback_display_when_unavailable(self):
+        """Если NVML VRAM недоступен, отображается безопасный fallback '-- / -- GB (--%)'."""
+        mock_gpu = MagicMock()
+        mock_gpu.get_memory_info.return_value = None
+        win = DashboardWindow(self.tray_app, self.config, self.watcher, gpu_telemetry=mock_gpu)
+        win.vram_lbl = MagicMock()
+        win._poll_telemetry()
+        win.vram_lbl.config.assert_called_with(text="🎮 VRAM: -- / -- GB (--%)")
+        win._on_close()
+
+    def test_poll_telemetry_skips_nvml_and_timer_when_hidden(self):
+        """Когда дашборд скрыт (withdrawn), _poll_telemetry() и reload_language() не опрашивают NVML и не взводят таймер."""
+        mock_gpu = MagicMock()
+        mock_gpu.get_memory_info.return_value = (1.0, 6.0, 16.7)
+        win = DashboardWindow(self.tray_app, self.config, self.watcher, gpu_telemetry=mock_gpu)
+        win.root.state = MagicMock(return_value="withdrawn")
+        win.root.after.reset_mock()
+        mock_gpu.reset_mock()
+
+        win._poll_telemetry()
+        win.reload_language()
+
+        mock_gpu.get_memory_info.assert_not_called()
+        win.root.after.assert_not_called()
+        win._on_close()
+
 
 class TestTelemetryRedesign(unittest.TestCase):
     def tearDown(self):
@@ -878,6 +981,7 @@ class TestTelemetryRedesign(unittest.TestCase):
         mock_gpu_tel.get_utilization_pct.return_value = 15
         mock_gpu_tel.get_clock_mhz.return_value = 850
         mock_gpu_tel.get_temperature_c.return_value = 49.0
+        mock_gpu_tel.get_memory_info.return_value = (1.5, 6.0, 25.0)
 
         dash = DashboardWindow(
             config_obj=mock_cfg,
@@ -887,6 +991,7 @@ class TestTelemetryRedesign(unittest.TestCase):
         )
 
         self.assertTrue(hasattr(dash, 'ram_lbl'), "ram_lbl widget must exist")
+        self.assertTrue(hasattr(dash, 'vram_lbl'), "vram_lbl widget must exist")
         self.assertTrue(hasattr(dash, 'cpu_pct_lbl'), "cpu_pct_lbl widget must exist")
         self.assertTrue(hasattr(dash, 'gpu_pct_lbl'), "gpu_pct_lbl widget must exist")
 
@@ -907,6 +1012,7 @@ class TestTelemetryRedesign(unittest.TestCase):
             dash.gpu_freq_lbl.config.assert_called_with(text="850 MHz")
             dash.gpu_temp_lbl.config.assert_called_with(text="49.0 °C")
             dash.ram_lbl.config.assert_called_with(text="📊 ОЗУ: 8.0 / 16.0 GB (50%)")
+            dash.vram_lbl.config.assert_called_with(text="🎮 VRAM: 1.5 / 6.0 GB (25%)")
 
         dashboard.DashboardWindow._instance = None
 

@@ -13,6 +13,8 @@ import ctypes
 import logging
 import os
 import sys
+import threading
+import time
 
 from typing import Any, Callable, Optional
 
@@ -390,6 +392,27 @@ class PowerMasterTrayApp:
         t = threading.Thread(target=_check_loop, daemon=True, name="PowerMasterUpdateCheck")
         t.start()
 
+    def _get_menu_action_lock(self) -> threading.Lock:
+        lock = getattr(self, "_menu_action_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._menu_action_lock = lock
+        return lock
+
+    def _get_icon_lock(self) -> threading.Lock:
+        lock = getattr(self, "_icon_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._icon_lock = lock
+        return lock
+
+    def _refresh_tray_menu(self) -> None:
+        if not self._icon:
+            return
+        with self._get_icon_lock():
+            if self._icon:
+                self._icon.menu = self.build_menu()
+
     def _check_for_updates_silent(self) -> None:
         try:
             import time
@@ -403,7 +426,7 @@ class PowerMasterTrayApp:
                 self._latest_release_info = rel_info
                 self.update_icon()
                 if self._icon:
-                    self._icon.menu = self.build_menu()
+                    self._refresh_tray_menu()
                     if config.notify_on_plan_change:
                         self._icon.notify(
                             f"Доступно обновление {rel_info.tag_name}!",
@@ -434,7 +457,7 @@ class PowerMasterTrayApp:
                 self._latest_release_info = rel_info
                 self.update_icon()
                 if self._icon:
-                    self._icon.menu = self.build_menu()
+                    self._refresh_tray_menu()
                 self._open_updater_action()
             else:
                 if self._icon:
@@ -471,15 +494,16 @@ class PowerMasterTrayApp:
                 style=config.icon_style,
                 has_update=self._has_available_update,
             )
-            self._icon.icon = new_img
-
             curr_lang = get_lang(config)
             active_name = get_plan_name(self._current_plan_guid, lang=curr_lang)
             mode_tag = tr("tray_tooltip_manual", lang=curr_lang) if self._watcher.has_manual_override else ""
             upd_tag = f"\n{tr('tray_update_available', lang=curr_lang, tag='')}" if self._has_available_update else ""
             plan_word = tr("tray_tooltip_plan", lang=curr_lang)
             power_status_word = tr("tray_tooltip_ac", lang=curr_lang) if is_ac else tr("tray_tooltip_dc", lang=curr_lang)
-            self._icon.title = f"{APP_TITLE}\n{plan_word}: {active_name}{mode_tag}\n{power_status_word}{upd_tag}"
+            with self._get_icon_lock():
+                if self._icon:
+                    self._icon.icon = new_img
+                    self._icon.title = f"{APP_TITLE}\n{plan_word}: {active_name}{mode_tag}\n{power_status_word}{upd_tag}"
         except Exception as e:
             logger.debug(f"Pystray icon/title update suppressed: {e}")
 
@@ -510,12 +534,12 @@ class PowerMasterTrayApp:
     def _on_settings_saved(self, new_data: dict) -> None:
         logger.info("Settings updated via GUI, refreshing tray and dashboard...")
         self.update_icon()
-        if self._icon:
-            self._icon.menu = self.build_menu()
+        self._refresh_tray_menu()
         if "battery_charge_limit" in new_data:
             AsusBatteryController.set_charge_limit_elevated(new_data["battery_charge_limit"])
         try:
             from dashboard import DashboardWindow
+            from gui_host import GuiHostThread
             inst = DashboardWindow._instance
             if inst is not None and getattr(inst, "root", None) is not None:
                 def _sync_dash():
@@ -524,7 +548,7 @@ class PowerMasterTrayApp:
                     if "ui_scale" in new_data:
                         inst.set_scale(float(new_data["ui_scale"]))
                     inst.reload_language()
-                inst.root.after(0, _sync_dash)
+                GuiHostThread.dispatch(_sync_dash)
         except Exception as e:
             logger.debug(f"Error syncing settings to dashboard: {e}")
 
@@ -561,21 +585,24 @@ class PowerMasterTrayApp:
             config.save()
             try:
                 from dashboard import DashboardWindow
+                from gui_host import GuiHostThread
                 inst = DashboardWindow._instance
                 if inst is not None and getattr(inst, "root", None) is not None:
-                    inst.root.after_idle(inst._update_battery_label)
+                    GuiHostThread.dispatch(inst._update_battery_label)
             except Exception:
                 pass
             if self._icon:
+                lang = get_lang(config)
                 self._icon.notify(
-                    f"Лимит зарядки аккумулятора установлен на {limit}%",
+                    tr("notify_battery_limit", lang=lang, limit=limit),
                     title="ASUS Battery Guard",
                 )
         else:
             if self._icon:
+                lang = get_lang(config)
                 self._icon.notify(
-                    f"Не удалось установить лимит: {msg}",
-                    title="ASUS Battery Guard - Ошибка",
+                    tr("notify_battery_limit_err", lang=lang, err=msg),
+                    title="ASUS Battery Guard",
                 )
 
     # --- Icon Style Handlers ---
@@ -590,8 +617,7 @@ class PowerMasterTrayApp:
         config.icon_style = style_code
         config.save()
         self.update_icon()
-        if self._icon:
-            self._icon.menu = self.build_menu()
+        self._refresh_tray_menu()
 
     # --- Tray Menu Text Size Handlers ---
     def _is_tray_menu_size_checked(self, mode: str) -> bool:
@@ -601,8 +627,7 @@ class PowerMasterTrayApp:
         logger.info(f"User switched tray menu text size to: {mode}")
         config.tray_menu_text_size = mode
         config.save()
-        if self._icon:
-            self._icon.menu = self.build_menu()
+        self._refresh_tray_menu()
         if self._icon and config.notify_on_plan_change:
             lang = get_lang(config)
             name_key = f"scale_mode_{mode}"
@@ -618,13 +643,13 @@ class PowerMasterTrayApp:
         config.set("ui_theme", theme_key)
         try:
             from dashboard import DashboardWindow
+            from gui_host import GuiHostThread
             inst = DashboardWindow._instance
             if inst is not None and getattr(inst, "root", None) is not None:
-                inst.root.after_idle(lambda: inst.set_theme(theme_key))
+                GuiHostThread.dispatch(lambda k=theme_key: inst.set_theme(k))
         except Exception as e:
             logger.debug(f"Failed to update dashboard theme: {e}")
-        if self._icon:
-            self._icon.menu = self.build_menu()
+        self._refresh_tray_menu()
         if self._icon and config.notify_on_plan_change:
             lang = get_lang(config)
             theme_key_map = {
@@ -640,10 +665,11 @@ class PowerMasterTrayApp:
 
     # --- Toggle Handlers ---
     def _is_auto_switching_checked(self) -> bool:
-        return config.auto_switching_enabled
+        has_override = (getattr(self._watcher, "has_manual_override", False) is True) or bool(config.manual_override_guid)
+        return bool(config.auto_switching_enabled) and not has_override
 
     def _toggle_auto_switching(self) -> None:
-        new_val = not config.auto_switching_enabled
+        new_val = not self._is_auto_switching_checked()
         config.auto_switching_enabled = new_val
         if new_val:
             self._watcher.clear_manual_override()
@@ -654,8 +680,7 @@ class PowerMasterTrayApp:
             st_text = tr("status_enabled" if new_val else "status_paused_manual", lang=lang)
             msg = tr("toast_auto_switch", lang=lang, status=st_text)
             self._icon.notify(msg, title=APP_TITLE)
-        if self._icon:
-            self._icon.menu = self.build_menu()
+        self._refresh_tray_menu()
         self.update_icon()
 
     def _is_energy_saver_checked(self) -> bool:
@@ -675,16 +700,16 @@ class PowerMasterTrayApp:
             st_text = tr("status_enabled" if new_val else "status_disabled", lang=lang)
             msg = tr("toast_energy_saver", lang=lang, status=st_text)
             self._icon.notify(msg, title=APP_TITLE)
-        if self._icon:
-            self._icon.menu = self.build_menu()
+        self._refresh_tray_menu()
         try:
             from dashboard import DashboardWindow
+            from gui_host import GuiHostThread
             inst = DashboardWindow._instance
             if inst is not None and getattr(inst, "root", None) is not None:
                 if hasattr(inst, "_update_toggles_ui"):
-                    inst.root.after(0, inst._update_toggles_ui)
+                    GuiHostThread.dispatch(inst._update_toggles_ui)
                 elif hasattr(inst, "_update_ui_state"):
-                    inst.root.after(0, inst._update_ui_state)
+                    GuiHostThread.dispatch(inst._update_ui_state)
         except Exception:
             pass
 
@@ -710,8 +735,7 @@ class PowerMasterTrayApp:
         ok, msg = AutostartManager.set_mode(new_mode)
         if self._icon and config.notify_on_plan_change:
             self._icon.notify(msg, title=APP_TITLE)
-        if self._icon:
-            self._icon.menu = self.build_menu()
+        self._refresh_tray_menu()
 
     def _toggle_autostart_user(self) -> None:
         curr = AutostartManager.get_mode()
@@ -719,8 +743,7 @@ class PowerMasterTrayApp:
         ok, msg = AutostartManager.set_mode(new_mode)
         if self._icon and config.notify_on_plan_change:
             self._icon.notify(msg, title=APP_TITLE)
-        if self._icon:
-            self._icon.menu = self.build_menu()
+        self._refresh_tray_menu()
 
     def _is_task_scheduler_checked(self) -> bool:
         return AutostartManager.is_task_scheduler_enabled()
@@ -730,8 +753,7 @@ class PowerMasterTrayApp:
         ok, msg = AutostartManager.set_task_scheduler_enabled(not current)
         if self._icon and config.notify_on_plan_change:
             self._icon.notify(msg, title=APP_TITLE)
-        if self._icon:
-            self._icon.menu = self.build_menu()
+        self._refresh_tray_menu()
 
     def _is_autostart_checked(self) -> bool:
         return AutostartManager.is_enabled()
@@ -740,8 +762,7 @@ class PowerMasterTrayApp:
         ok, msg = AutostartManager.toggle()
         if self._icon and config.notify_on_plan_change:
             self._icon.notify(msg, title=APP_TITLE)
-        if self._icon:
-            self._icon.menu = self.build_menu()
+        self._refresh_tray_menu()
 
     def _restart_as_admin(self) -> None:
         """Relaunches PowerMaster with elevated Administrator privileges (preserving mutex on UAC cancel)."""
@@ -935,7 +956,7 @@ class PowerMasterTrayApp:
             Menu.SEPARATOR,
             # Power Plan Selection (Locked when Auto-switching is active)
             MenuItem(
-                lambda item: tr("tray_power_plans", lang=get_lang(config), mode=tr("tray_power_plans_auto", lang=get_lang(config)) if config.auto_switching_enabled else tr("tray_power_plans_manual", lang=get_lang(config))),
+                lambda item: tr("tray_power_plans", lang=get_lang(config), mode=tr("tray_power_plans_auto", lang=get_lang(config)) if self._is_auto_switching_checked() else tr("tray_power_plans_manual", lang=get_lang(config))),
                 Menu(
                     MenuItem(
                         f"⚡ {get_plan_name(GUID_HIGH_PERFORMANCE, lang=curr_lang)}",
@@ -1039,7 +1060,24 @@ class PowerMasterTrayApp:
 
         return Menu(*items)
 
-    def _dismiss_tk_tray_menu(self) -> None:
+    def _run_menu_action_async(self, fn: Callable[[], None]) -> threading.Thread:
+        """Executes blocking tray menu actions serialized off the Tkinter GUI thread."""
+        lock = self._get_menu_action_lock()
+
+        def _runner() -> None:
+            with lock:
+                try:
+                    fn()
+                except Exception as e:
+                    logger.error(f"Tray menu action error: {e}")
+
+        t = threading.Thread(target=_runner, daemon=True, name="TrayMenuAction")
+        t.start()
+        return t
+
+    def _dismiss_tk_tray_menu(self, expected_gen: Optional[int] = None) -> None:
+        if expected_gen is not None and expected_gen != getattr(self, "_tk_menu_gen", None):
+            return
         menu = getattr(self, "_active_tk_menu", None)
         self._active_tk_menu = None
         if menu is not None:
@@ -1057,6 +1095,10 @@ class PowerMasterTrayApp:
 
     def _show_tk_tray_menu(self) -> bool:
         try:
+            now = time.monotonic()
+            if now - getattr(self, "_last_tk_menu_request_ts", 0.0) < 0.25:
+                return True
+
             from dashboard import DashboardWindow, prewarm_dashboard
             inst = DashboardWindow._instance
             root = getattr(inst, "root", None) if inst is not None else None
@@ -1072,20 +1114,27 @@ class PowerMasterTrayApp:
             pt = wintypes.POINT()
             user32.GetCursorPos(ctypes.byref(pt))
             x, y = int(pt.x), int(pt.y)
-            try:
-                root.after_idle(lambda: self._popup_tk_menu_on_gui(root, x, y))
-                return True
-            except Exception as exc:
-                logger.warning(f"Dashboard Tcl loop unreachable ({exc}). Resurrecting prewarmed GUI...")
+            self._last_tk_menu_request_ts = now
+
+            from gui_host import GuiHostThread
+            dispatched = GuiHostThread.dispatch(lambda: self._popup_tk_menu_on_gui(root, x, y))
+            if not dispatched:
+                logger.warning("Dashboard Tcl loop unreachable via GuiHostThread. Resurrecting prewarmed GUI...")
                 DashboardWindow._instance = None
                 self._tk_menu_anchor = None
                 prewarm_dashboard(self, config, getattr(self, "_watcher", None))
                 return False
+            return True
         except Exception as e:
             logger.debug(f"Failed to show Tk tray menu: {e}")
             return False
 
     def _popup_tk_menu_on_gui(self, root, x, y):
+        if getattr(self, "_tk_menu_in_popup", False):
+            return None
+
+        gen = getattr(self, "_tk_menu_gen", 0) + 1
+        self._tk_menu_gen = gen
         self._dismiss_tk_tray_menu()
 
         anchor = getattr(self, "_tk_menu_anchor", None)
@@ -1095,9 +1144,9 @@ class PowerMasterTrayApp:
                 anchor.overrideredirect(True)
                 anchor.attributes("-topmost", True)
                 anchor.attributes("-alpha", 0.01)
-                anchor.bind("<FocusOut>", lambda e: root.after(50, self._dismiss_tk_tray_menu))
                 anchor.bind("<Escape>", lambda e: self._dismiss_tk_tray_menu())
                 self._tk_menu_anchor = anchor
+            anchor.bind("<FocusOut>", lambda e, g=gen: root.after(50, lambda g=g: self._dismiss_tk_tray_menu(expected_gen=g)))
             anchor.geometry(f"1x1+{x}+{y}")
             anchor.deiconify()
             anchor.lift()
@@ -1124,17 +1173,25 @@ class PowerMasterTrayApp:
         active_bg = t.get("btn_accent_bg", "#00ffff")
         active_fg = t.get("btn_accent_fg", "#000000")
 
-        menu = tk.Menu(
-            anchor,
-            tearoff=0,
-            font=font_main,
-            bg=bg_col,
-            fg=fg_col,
-            activebackground=active_bg,
-            activeforeground=active_fg,
-            relief="flat",
-            bd=1,
-        )
+        try:
+            menu = tk.Menu(
+                anchor,
+                tearoff=0,
+                font=font_main,
+                bg=bg_col,
+                fg=fg_col,
+                activebackground=active_bg,
+                activeforeground=active_fg,
+                relief="flat",
+                bd=1,
+            )
+        except tk.TclError as exc:
+            logger.warning(f"Failed to create Tk tray menu ({exc}). Resurrecting prewarmed GUI...")
+            from dashboard import DashboardWindow, prewarm_dashboard
+            DashboardWindow._instance = None
+            self._tk_menu_anchor = None
+            prewarm_dashboard(self, config, getattr(self, "_watcher", None))
+            return None
         self._active_tk_menu = menu
 
         def make_sub():
@@ -1173,7 +1230,7 @@ class PowerMasterTrayApp:
             prefix = "✓ " if checked else "   "
             style_sub.add_command(
                 label=f"{prefix}{tr(label_key, lang=curr_lang)}",
-                command=lambda c=code: self._set_icon_style_action(c),
+                command=lambda c=code: self._run_menu_action_async(lambda c=c: self._set_icon_style_action(c)),
             )
         menu.add_cascade(label=tr("tray_icon_style", lang=curr_lang), menu=style_sub)
 
@@ -1187,7 +1244,7 @@ class PowerMasterTrayApp:
             prefix = "✓ " if checked else "   "
             size_sub.add_command(
                 label=f"{prefix}{tr(size_key, lang=curr_lang)}",
-                command=lambda m=mode_key: self._set_tray_menu_size_action(m),
+                command=lambda m=mode_key: self._run_menu_action_async(lambda m=m: self._set_tray_menu_size_action(m)),
             )
         menu.add_cascade(label=tr("tray_text_size", lang=curr_lang), menu=size_sub)
 
@@ -1202,7 +1259,7 @@ class PowerMasterTrayApp:
             prefix = "✓ " if checked else "   "
             theme_sub.add_command(
                 label=f"{prefix}{tr(th_label_key, lang=curr_lang)}",
-                command=lambda k=th_key: self._set_ui_theme_action(k),
+                command=lambda k=th_key: self._run_menu_action_async(lambda k=k: self._set_ui_theme_action(k)),
             )
         menu.add_cascade(label=tr("tray_theme", lang=curr_lang), menu=theme_sub)
 
@@ -1228,11 +1285,14 @@ class PowerMasterTrayApp:
             p_name = get_plan_name(guid, lang=curr_lang)
             plan_sub.add_command(
                 label=f"{prefix}{emoji} {p_name}",
-                command=lambda g=guid: self._set_plan_action(g),
+                command=lambda g=guid: self._run_menu_action_async(lambda g=g: self._set_plan_action(g)),
             )
         plan_sub.add_separator()
-        plan_sub.add_command(label=tr("btn_resume_auto_footer", lang=curr_lang), command=self._resume_auto_action)
-        plan_mode_str = tr("tray_power_plans_auto" if config.auto_switching_enabled else "tray_power_plans_manual", lang=curr_lang)
+        plan_sub.add_command(
+            label=tr("btn_resume_auto_footer", lang=curr_lang),
+            command=lambda: self._run_menu_action_async(self._resume_auto_action),
+        )
+        plan_mode_str = tr("tray_power_plans_auto" if self._is_auto_switching_checked() else "tray_power_plans_manual", lang=curr_lang)
         plan_label = tr("tray_power_plans", lang=curr_lang, mode=plan_mode_str)
         menu.add_cascade(label=plan_label, menu=plan_sub)
 
@@ -1247,26 +1307,26 @@ class PowerMasterTrayApp:
             prefix = "✓ " if checked else "   "
             bat_sub.add_command(
                 label=f"{prefix}{desc}",
-                command=lambda l=lim: self._set_limit_action(l),
+                command=lambda l=lim: self._run_menu_action_async(lambda l=l: self._set_limit_action(l)),
             )
         menu.add_cascade(label=tr("tray_battery_limit", lang=curr_lang), menu=bat_sub)
 
-        as_on = bool(config.auto_switching_enabled)
+        as_on = self._is_auto_switching_checked()
         menu.add_command(
             label=f"{'✓ ' if as_on else '   '}{tr('tray_auto_switch', lang=curr_lang)}",
-            command=self._toggle_auto_switching,
+            command=lambda: self._run_menu_action_async(self._toggle_auto_switching),
         )
 
         es_on = self._is_energy_saver_checked()
         menu.add_command(
             label=f"{'✓ ' if es_on else '   '}{tr('tray_energy_saver', lang=curr_lang)}",
-            command=self._toggle_energy_saver,
+            command=lambda: self._run_menu_action_async(self._toggle_energy_saver),
         )
 
         notif_on = bool(config.notify_on_plan_change)
         menu.add_command(
             label=f"{'✓ ' if notif_on else '   '}{tr('tray_notifications', lang=curr_lang)}",
-            command=self._toggle_notifications,
+            command=lambda: self._run_menu_action_async(self._toggle_notifications),
         )
 
         auto_sub = make_sub()
@@ -1283,26 +1343,29 @@ class PowerMasterTrayApp:
             auto_mode = "none"
         auto_sub.add_command(
             label=f"{'✓ ' if auto_mode == 'admin' else '   '}🛡️ " + ("Autostart: Administrator (no UAC)" if curr_lang == "en" else "От имени Администратора (без UAC)"),
-            command=self._toggle_autostart_admin,
+            command=lambda: self._run_menu_action_async(self._toggle_autostart_admin),
         )
         auto_sub.add_command(
             label=f"{'✓ ' if auto_mode == 'user' else '   '}👤 " + ("Autostart: Standard (User)" if curr_lang == "en" else "Обычный запуск (без прав Администратора)"),
-            command=self._toggle_autostart_user,
+            command=lambda: self._run_menu_action_async(self._toggle_autostart_user),
         )
         menu.add_cascade(label=tr("tray_autostart", lang=curr_lang), menu=auto_sub)
 
         menu.add_separator()
-        menu.add_command(label=tr("tray_check_updates", lang=curr_lang), command=self._check_updates_manual_action)
+        menu.add_command(
+            label=tr("tray_check_updates", lang=curr_lang),
+            command=lambda: self._run_menu_action_async(self._check_updates_manual_action),
+        )
 
         if not is_admin():
             menu.add_command(
                 label=tr("tray_restart_admin", lang=curr_lang),
-                command=self._restart_as_admin,
+                command=lambda: self._run_menu_action_async(self._restart_as_admin),
             )
         else:
             menu.add_command(
                 label=tr("tray_restart", lang=curr_lang),
-                command=self._restart_as_admin,
+                command=lambda: self._run_menu_action_async(self._restart_as_admin),
             )
 
         menu.add_separator()
@@ -1324,13 +1387,15 @@ class PowerMasterTrayApp:
                     user32.PostMessageW(hwnd, 0x0000, 0, 0)  # WM_NULL per Microsoft KB135788
                 except Exception:
                     pass
-            root.after(100, self._dismiss_tk_tray_menu)
+            root.after(100, lambda g=gen: self._dismiss_tk_tray_menu(expected_gen=g))
 
         menu.bind("<Unmap>", _on_menu_unmap)
         menu.bind("<Escape>", lambda e: self._dismiss_tk_tray_menu())
+        self._tk_menu_in_popup = True
         try:
             menu.tk_popup(x, y)
         finally:
+            self._tk_menu_in_popup = False
             try:
                 menu.grab_release()
             except Exception:

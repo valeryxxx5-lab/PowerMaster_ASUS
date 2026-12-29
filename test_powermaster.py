@@ -1685,7 +1685,7 @@ class TestVersion0262Features(unittest.TestCase):
 
     def test_config_version_and_deep_idle_defaults(self):
         from config import APP_VERSION, config
-        self.assertEqual(APP_VERSION, "0.2.66")
+        self.assertEqual(APP_VERSION, "0.2.67")
         self.assertTrue(config.enable_deep_idle)
         self.assertEqual(config.deep_idle_timeout_seconds, 180)
         self.assertTrue(config.deep_idle_aura_off)
@@ -1751,7 +1751,8 @@ class TestVersion0262Features(unittest.TestCase):
         with patch("power_plan.PowerPlanManager.set_active_plan") as mock_set_plan, \
              patch("power_plan.PowerPlanManager.get_active_plan", return_value=(GUID_BALANCED, "Balanced")), \
              patch("power_plan.PowerPlanManager.apply_deep_idle_power_tweaks") as mock_tweaks, \
-             patch("asus_battery.AsusBatteryController.set_keyboard_backlight_direct") as mock_aura:
+             patch("asus_battery.AsusBatteryController.set_keyboard_backlight_direct") as mock_aura, \
+             patch.object(PowerWatcher, "_query_keyboard_backlight_brightness", return_value=1):
 
             watcher = PowerWatcher()
             self.assertFalse(watcher.is_deep_idle)

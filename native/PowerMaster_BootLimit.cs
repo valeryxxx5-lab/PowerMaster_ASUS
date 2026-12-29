@@ -11,8 +11,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PowerMaster_BootLimit")]
 [assembly: AssemblyProduct("PowerMaster ASUS TUF")]
-[assembly: AssemblyVersion("0.2.66.0")]
-[assembly: AssemblyFileVersion("0.2.66.0")]
+[assembly: AssemblyVersion("0.2.67.0")]
+[assembly: AssemblyFileVersion("0.2.67.0")]
 
 namespace PowerMasterBootLimit
 {
